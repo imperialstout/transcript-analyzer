@@ -80,10 +80,12 @@ _PRESALES_SIESALES_KW = re.compile(
 )
 _PRESALES_SIESALES_WS = re.compile(r"siesales|sie.sales|grid\s+software|\(siesales\)", re.IGNORECASE)
 
-_SIEMENS_GENERAL_WS = {"siemens all", "cross-stream", "cross-division"}
+_SIEMENS_GENERAL_WS = {"siemens all", "siemens-general", "cross-stream", "cross-division"}
+_SI_RCA_WS = re.compile(r"^si(?:[\s-]|$)")
 _SIEMENS_GENERAL_KW = re.compile(r"\b(hana|eike|tara|gunnar)\b", re.IGNORECASE)
 
 _ADMIN_WS = {"internal", "internal-salesforce"}
+_TAYO_KW = re.compile(r"\btayo\b", re.IGNORECASE)
 _ADMIN_TITLE_KW = re.compile(
     r"tune-in|practice\s+team|revcloud\s+community|introduction\s+to|survey\b|jodi\b",
     re.IGNORECASE,
@@ -171,6 +173,9 @@ def classify_program(path: Path) -> str:
     # Admin — not written to any STATUS.md
     if ws_lower in _ADMIN_WS or _ADMIN_TITLE_KW.search(title):
         return _ADMIN_PROGRAM
+    # Tayo 1:1s are practice-lead time, never Siemens program signal
+    if _TAYO_KW.search(title) or any(_TAYO_KW.search(p) for p in meta["participants"]):
+        return _ADMIN_PROGRAM
 
     # Presales signals (check before DISW/SI so Energy/Healthineers/FS meetings
     # don't fall into the broader DISW or SI-RCA buckets)
@@ -206,12 +211,18 @@ def classify_program(path: Path) -> str:
     if _DISW_CPQ_TITLE_KW.search(title):
         return "DISW-CPQ"
 
+    # SI workstream tag ("SI", "SI RCA", "SI-RCA", "SI stream") beats the exec-name
+    # heuristics below — Gunnar et al. attend nearly every SI call.
+    if _SI_RCA_WS.match(ws_lower):
+        return "SI-RCA"
+
     # siemens-general — cross-division exec signals
     if ws_lower in _SIEMENS_GENERAL_WS:
         return "siemens-general"
-    if _SIEMENS_GENERAL_KW.search(title) or any(
-        _SIEMENS_GENERAL_KW.search(p) for p in meta["participants"]
-    ):
+    if _SIEMENS_GENERAL_KW.search(title):
+        return "siemens-general"
+    # Participant names only count when the file carries no workstream tag at all.
+    if not ws_lower and any(_SIEMENS_GENERAL_KW.search(p) for p in meta["participants"]):
         return "siemens-general"
 
     # SI-RCA — catch-all for Siemens files

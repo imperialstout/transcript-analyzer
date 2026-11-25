@@ -13,6 +13,8 @@ Classification keyword map (first match wins):
     presales-energy           workstream/title: Energy, SE, Siemens Energy
     presales-healthineers     workstream/title: Healthineers, SHS
     presales-financial-services  workstream/title: Financial Services, SFS, Siemens Financial
+    SI-B-Migration            workstream/title: SI-B, Germany, country readiness/rollout,
+                              readiness pre-check
     DISW-RCA                  workstream: DI-SW RCA, DISW RCA, RCA PoC, DISW RCA
                               participants: Chandan, Sanjay
                               title: POC, RCA PoC
@@ -80,6 +82,11 @@ _PRESALES_SIESALES_KW = re.compile(
 )
 _PRESALES_SIESALES_WS = re.compile(r"siesales|sie.sales|grid\s+software|\(siesales\)", re.IGNORECASE)
 
+_SI_B_MIGRATION_KW = re.compile(
+    r"\bsi[\s-]b\b|\bgermany\b|country\s+(?:readiness|rollout)|readiness\s+pre-?check",
+    re.IGNORECASE,
+)
+
 _SIEMENS_GENERAL_WS = {"siemens all", "siemens-general", "cross-stream", "cross-division"}
 _SI_RCA_WS = re.compile(r"^si(?:[\s-]|$)")
 _SIEMENS_GENERAL_KW = re.compile(r"\b(hana|eike|tara|gunnar)\b", re.IGNORECASE)
@@ -99,6 +106,7 @@ PROGRAMS = [
     "presales-healthineers",
     "presales-financial-services",
     "presales-sx-prd",
+    "SI-B-Migration",
     "DISW-RCA",
     "DISW-CPQ",
     "siemens-general",
@@ -192,6 +200,10 @@ def classify_program(path: Path) -> str:
         return "presales-healthineers"
     if _PRESALES_FS_KW.search(ws) or _PRESALES_FS_KW.search(title):
         return "presales-financial-services"
+
+    # SI-B-Migration — country rollouts onto the SI-RCA configuration
+    if _SI_B_MIGRATION_KW.search(ws) or _SI_B_MIGRATION_KW.search(title):
+        return "SI-B-Migration"
 
     # DISW-RCA — RCA PoC signals
     if any(kw in ws_lower for kw in _DISW_RCA_WORKSTREAMS):
@@ -457,6 +469,7 @@ def _status_paths(gov_repo: Path) -> dict[str, Path]:
     """Map program key → STATUS.md path within the governance repo."""
     return {
         "SI-RCA": gov_repo / "SI-RCA" / "STATUS.md",
+        "SI-B-Migration": gov_repo / "SI-B-Migration" / "STATUS.md",
         "DISW-RCA": gov_repo / "DISW-RCA" / "STATUS.md",
         "DISW-CPQ": gov_repo / "DISW-CPQ" / "STATUS.md",
         "siemens-general": gov_repo / "siemens-general" / "STATUS.md",

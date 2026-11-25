@@ -2558,7 +2558,7 @@ def _get_programs() -> list[dict]:
 
 _PROG_ORDER_PATH = Path("~/.config/transcript-analyzer/prog_order.json").expanduser()
 _DEFAULT_PROG_ORDER = [
-    "SI-RCA", "DISW-RCA", "DISW-CPQ", "siemens-general",
+    "SI-RCA", "SI-B-Migration", "DISW-RCA", "DISW-CPQ", "siemens-general",
     "presales-sx-prd", "presales-disw-spm", "presales-siesales-cpqplus",
     "presales-energy", "presales-healthineers", "presales-financial-services",
     "_unassigned",

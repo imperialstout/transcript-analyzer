@@ -153,6 +153,7 @@ Used in `program` field of brief-state items, and as the `program:` frontmatter 
 | Program key | What it covers | STATUS.md location |
 |---|---|---|
 | `SI-RCA` | SherpaX SI track — design board, architecture, cross-pod, BuildingX, SolSys | `SI-RCA/STATUS.md` |
+| `SI-B-Migration` | SI-B country rollouts onto the SI-RCA configuration (Germany first; Switzerland = Customer Zero) | `SI-B-Migration/STATUS.md` |
 | `DISW-RCA` | DI-SW RCA POC + Migration Assistant; Chandan/Sanjay meetings | `DISW-RCA/STATUS.md` |
 | `DISW-CPQ` | DI-SW CPQ+; Neeraj, Tequila, Kortney, Digital Industries meetings | `DISW-CPQ/STATUS.md` |
 | `siemens-general` | Cross-division exec; Hana, Eike, Tara, Gunnar; workstream "Siemens All" | `siemens-general/STATUS.md` |
@@ -164,7 +165,7 @@ Used in `program` field of brief-state items, and as the `program:` frontmatter 
 | `presales-siesales-cpqplus` | SieSales SI CPQ+ → RCA migration (Grid Software / GSW); si-cpqdev2 source org | `presales/SieSales-CPQplus/STATUS.md` |
 | `_admin` | Internal Salesforce, practice team, non-project — **not written to any STATUS.md** | — |
 
-Classification priority (first match wins): SX-PRD → DISW-SPM → SieSales → Energy → Healthineers → Financial-Services → DISW-RCA → DISW-CPQ → siemens-general → SI-RCA catch-all.
+Classification priority (first match wins): SX-PRD → DISW-SPM → SieSales → Energy → Healthineers → Financial-Services → SI-B-Migration → DISW-RCA → DISW-CPQ → siemens-general → SI-RCA catch-all.
 
 ---
 

@@ -267,6 +267,7 @@ Cross-repo sweep that keeps governance STATUS.md files in `~/code/SiemensRCAGov`
 | `presales-energy` | workstream/title: Energy, SE, Siemens Energy |
 | `presales-healthineers` | workstream/title: Healthineers, SHS |
 | `presales-financial-services` | workstream/title: Financial Services, SFS |
+| `SI-B-Migration` | workstream/title: SI-B, Germany, country readiness/rollout, readiness pre-check |
 | `DISW-RCA` | workstream: DI-SW RCA/DISW RCA/RCA PoC; participants: Chandan, Sanjay |
 | `DISW-CPQ` | workstream prefix DI-SW/DISW; title: Digital Industries, Neeraj, Tequila, Kortney |
 | `siemens-general` | workstream: Siemens All, cross-stream, executive; title/participants: Hana, Eike, Tara, Gunnar |

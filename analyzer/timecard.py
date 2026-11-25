@@ -14,9 +14,10 @@ Rows (matching the Slack Weekly Timecard Compiler skill):
     DISW POC     — RCA proof-of-concept within DI-SW (Chandan, Sanjay, RCA PoC)
     Presales     — Energy, Healthineers, Financial Services opportunity calls
     SI RCA       — SI/RCA governance, design board, architecture, cross-stream
+    SI-B Migration — SI-B country rollouts (Germany first) onto the SI-RCA configuration
     Z-Admin      — Internal Salesforce, practice, admin, non-project 1:1s
 
-Bucketing priority order (first match wins):
+Bucketing priority order (first match wins; SI-B Migration is checked before step 1):
     1. DISW POC  — workstream contains "RCA PoC" / "DI-SW RCA" OR participant
                    names Chandan / Sanjay on a DI-SW workstream file
     2. DISW      — workstream starts with "DI-SW" or contains "DISW" or
@@ -62,9 +63,10 @@ ROW_DISW = "Siemens Digital Industries Software (DISW)"
 ROW_DISW_POC = "DISW POC — RCA Proof of Concept"
 ROW_PRESALES = "Presales"
 ROW_SI_RCA = "Competency Center / SI RCA"
+ROW_SI_B = "SI-B Migration"
 ROW_ADMIN = "Z-Administrative Tasks"
 
-_ALL_ROWS = [ROW_DISW, ROW_DISW_POC, ROW_PRESALES, ROW_SI_RCA, ROW_ADMIN]
+_ALL_ROWS = [ROW_DISW, ROW_DISW_POC, ROW_PRESALES, ROW_SI_RCA, ROW_SI_B, ROW_ADMIN]
 
 # ---------------------------------------------------------------------------
 # Keyword sets for title-based classification
@@ -87,6 +89,12 @@ _PRESALES_WORKSTREAM_KW = re.compile(
 )
 _PRESALES_TITLE_KW = re.compile(
     r"\benergy\b|siemens\s+energy|\bshs\b|healthineers|financial\s+services|\bsfs\b|siemens\s+financial",
+    re.IGNORECASE,
+)
+
+# SI-B country rollouts onto the SI-RCA configuration (Germany first).
+_SI_B_KW = re.compile(
+    r"\bsi[\s-]b\b|\bgermany\b|country\s+(?:readiness|rollout)|readiness\s+pre-?check",
     re.IGNORECASE,
 )
 
@@ -196,6 +204,10 @@ def _classify(meta: _FileMeta) -> str:
     # 0b. SX-PRD / subscription management is presales, regardless of participants
     if _SX_PRD_KW.search(meta.workstream) or _SX_PRD_KW.search(meta.title):
         return ROW_PRESALES
+
+    # 0c. SI-B Migration — country rollouts (billed separately from SI RCA)
+    if _SI_B_KW.search(meta.workstream) or _SI_B_KW.search(meta.title):
+        return ROW_SI_B
 
     # 1. DISW POC — explicit workstream, title keyword (POC/RCA PoC), or
     #    Chandan/Sanjay as participant (regardless of workstream — these names
@@ -309,6 +321,12 @@ _ROW_SCOPE = {
         "translation, UC0-UC3, SIT/E2E readiness, Design Board). OMIT anything about the DI-SW PoC, "
         "DI-SW/EDA/GSCS, BRE-limit PoC workarounds, account pipeline, and SX-PRD/subscription management."
     ),
+    ROW_SI_B: (
+        "SCOPE: this entry is for the SI-B Migration project only — rolling additional SI-B countries "
+        "(Germany first) onto RCA using the SI-RCA configuration: country readiness pre-check, "
+        "global-template deviation, localization, integration/data readiness. OMIT SI RCA build work, "
+        "DI-SW, and SX-PRD."
+    ),
     ROW_DISW: (
         "SCOPE: this entry is for Digital Industries Software (DI-SW) only. OMIT SI RCA work and "
         "SX-PRD/SX-MP subscription management (billed to Presales)."
@@ -318,7 +336,7 @@ _ROW_SCOPE = {
     ),
 }
 
-_CLIENT_ROWS = {ROW_DISW, ROW_DISW_POC, ROW_SI_RCA, ROW_PRESALES}
+_CLIENT_ROWS = {ROW_DISW, ROW_DISW_POC, ROW_SI_RCA, ROW_SI_B, ROW_PRESALES}
 
 
 def _compress(entries: list[_FileMeta], system: str, model: str, client_row: bool = False) -> str:
@@ -559,7 +577,7 @@ def run_timecard(target_date: Optional[date] = None) -> int:
 
     # Key accomplishments: pull from non-admin, non-empty cells
     accomplishments = []
-    for row in [ROW_DISW, ROW_DISW_POC, ROW_PRESALES, ROW_SI_RCA]:
+    for row in [ROW_DISW, ROW_DISW_POC, ROW_PRESALES, ROW_SI_RCA, ROW_SI_B]:
         for d in week_days:
             cell = output_rows[row][d]
             if cell and cell != "—" and not cell.startswith("*(cal only)*"):

@@ -44,6 +44,7 @@ _SOURCE_PROGRAM_MAP = [
     ("presales-sx-prd",        ["sx-prd", "presales-sx", "subscription management"]),
     ("presales-energy",        ["energy", "siemens energy"]),
     ("presales-healthineers",  ["healthineers", "shs"]),
+    ("SI-B-Migration",         ["si-b", "si b ", "germany", "readiness pre-check", "country rollout"]),
     ("DISW-RCA",               ["disw rca", "disw-rca", "di-sw rca", "rca poc", "rca p0c"]),
     ("DISW-CPQ",               ["disw cpq", "disw-cpq", "di-sw cpq", "tequila", "neeraj"]),
     ("siemens-general",        ["slack canvas", "account review", "cross-stream", "siemens all",

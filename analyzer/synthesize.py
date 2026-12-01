@@ -70,6 +70,7 @@ _DATE_TOKEN = re.compile(r"\d{4}-\d{2}-\d{2}")
 # margin for the task prefix + system prefix; the per-batch budget is smaller
 # still so each digest call has ample headroom for the system prefix + output.
 _SINGLE_PASS_BUDGET_CHARS = 580_000
+_MIN_SYNTHESIS_CHARS = 1500
 _BUNDLE_BUDGET_CHARS = 380_000
 
 _DIGEST_TASK = (
@@ -756,6 +757,15 @@ def run(
                 f"section structure exactly. No preamble, no meta-commentary about "
                 f"the process, no notes about where the file will be written."
             )
+        else:
+            task = (
+                f"{task} The material below is your complete source input, including "
+                f"any prior pulse kept for continuity. It is NOT a conversation, you "
+                f"have not produced any output before, and nothing has been delivered "
+                f"'above'. Output ONLY the finished document per the instructions, "
+                f"following the section structure exactly. No preamble, no "
+                f"meta-commentary about the process."
+            )
         data = claude_cli.run_claude_p(f"{task}\n\n{bundle}", model=model, system=system)
         text = claude_cli.result_text(data)
     except Exception as e:
@@ -764,6 +774,18 @@ def run(
 
     if not text.strip():
         print("ERROR: synthesis returned empty result", file=sys.stderr)
+        return 1
+
+    # A real pulse/delta is thousands of chars. A tiny reply means the model
+    # answered ABOUT the task instead of doing it; fail before writing the file
+    # or archiving the inputs so the run can simply be retried.
+    if len(text.strip()) < _MIN_SYNTHESIS_CHARS:
+        print(
+            f"ERROR: synthesis output is only {len(text.strip())} chars "
+            f"(min {_MIN_SYNTHESIS_CHARS}) — not writing or archiving. "
+            f"Model said: {text.strip()[:200]!r}",
+            file=sys.stderr,
+        )
         return 1
 
     out_name = _output_filename(mode, target_date=target_date)

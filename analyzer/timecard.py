@@ -1,7 +1,7 @@
 """Weekly Timecard Compiler.
 
 Reads filed [ANALYZED] outputs for a target week (Mon–Fri), classifies each
-meeting into one of five timecard rows using workstream frontmatter + title
+meeting into one of the timecard rows using workstream frontmatter + title
 keyword rules, then calls Claude to compress the per-row, per-day work into a
 ≤255-character summary. Writes a [TIMECARD].md file to Analyzed/.
 
@@ -10,16 +10,16 @@ Usage (via synthesize dispatch):
     python -m analyzer synthesize --mode timecard --date 2026-08-25  # any date in target week
 
 Rows (matching the Slack Weekly Timecard Compiler skill):
-    DISW         — Digital Industries Software: PoC, CPQ legacy, DI-SW work
-    DISW POC     — RCA proof-of-concept within DI-SW (Chandan, Sanjay, RCA PoC)
+    DISW         — Digital Industries Software: CPQ+, RCA PoC + migration, DI-SW work
+                   (the separate DISW POC row was merged in 2026-12-08)
     Presales     — Energy, Healthineers, Financial Services opportunity calls
-    SI RCA       — SI/RCA governance, design board, architecture, cross-stream
+    Z-Project Support — SI RCA governance, design board, architecture, cross-stream
+                   (non-billable since the 2026-11-18 role change; uncredited "Z time")
     SI-B Migration — SI-B country rollouts (Germany first) onto the SI-RCA configuration
     Z-Admin      — Internal Salesforce, practice, admin, non-project 1:1s
 
 Bucketing priority order (first match wins; SI-B Migration is checked before step 1):
-    1. DISW POC  — workstream contains "RCA PoC" / "DI-SW RCA" OR participant
-                   names Chandan / Sanjay on a DI-SW workstream file
+    1. DISW      — workstream contains "RCA PoC" / "DI-SW RCA", or title has PoC keywords
     2. DISW      — workstream starts with "DI-SW" or contains "DISW" or
                    title keywords: DISW, Digital Industries, BT SW, Neeraj,
                    Tequila, Kortney, landscape, billing
@@ -28,8 +28,8 @@ Bucketing priority order (first match wins; SI-B Migration is checked before ste
     4. Z-Admin   — workstream in ("internal", "internal-salesforce") OR title
                    keywords: Tune-In, Practice Team, RevCloud Community,
                    introduction to, survey, Jodi
-    5. SI RCA    — everything else Siemens (cross-stream, SI*, Siemens All*)
-    (Unclassifiable files get a warning and are assigned to SI RCA as fallback)
+    5. Z-Project Support — everything else Siemens (cross-stream, SI*, Siemens All*)
+    (Unclassifiable files get a warning and are assigned to Z-Project Support as fallback)
 
 Duration heuristic:
     meeting_type "standup" or "daily" → 30 min; else 60 min.
@@ -60,18 +60,16 @@ from . import calendar_reader
 # Row constants — names must match what you paste into the timecard system
 # ---------------------------------------------------------------------------
 ROW_DISW = "Siemens Digital Industries Software (DISW)"
-ROW_DISW_POC = "DISW POC — RCA Proof of Concept"
 ROW_PRESALES = "Presales"
-ROW_SI_RCA = "Competency Center / SI RCA"
+ROW_Z_PROJECT = "Z-Project Support"
 ROW_SI_B = "SI-B Migration"
 ROW_ADMIN = "Z-Administrative Tasks"
 
-_ALL_ROWS = [ROW_DISW, ROW_DISW_POC, ROW_PRESALES, ROW_SI_RCA, ROW_SI_B, ROW_ADMIN]
+_ALL_ROWS = [ROW_DISW, ROW_PRESALES, ROW_SI_B, ROW_Z_PROJECT, ROW_ADMIN]
 
 # ---------------------------------------------------------------------------
 # Keyword sets for title-based classification
 # ---------------------------------------------------------------------------
-_DISW_POC_PARTICIPANTS = {"chandan", "sanjay"}
 _DISW_POC_WORKSTREAMS = {"di-sw rca poc", "disw rca poc", "di-sw rca", "rca poc", "disw rca"}
 _DISW_POC_TITLE_KW = re.compile(r"\bpoc\b|rca\s+poc|di-sw\s+rca", re.IGNORECASE)
 
@@ -108,7 +106,9 @@ _NOISE_BODY_KW = re.compile(r"no meeting content|no analysis produced", re.IGNOR
 _ADMIN_TITLE_KW = re.compile(
     r"tune-in|practice\s+team|revcloud\s+community|introduction\s+to|survey\b|jodi\b"
     r"|revcloud\s+and\s+spiff|spiff\s+practice|rc\s+practice|revenue\s+cloud\s+practice"
-    r"|break\s+room\b",
+    r"|break\s+room\b"
+    r"|tune\s+in\b|all\s+company\s+call|financial\s+results|world\s+tour"
+    r"|\bai-201\b|revcloud\s+learning|meet\s+and\s+greet|emerging\s+specialist",
     re.IGNORECASE,
 )
 _ADMIN_WORKSTREAMS = {"internal", "internal-salesforce"}
@@ -209,15 +209,12 @@ def _classify(meta: _FileMeta) -> str:
     if _SI_B_KW.search(meta.workstream) or _SI_B_KW.search(meta.title):
         return ROW_SI_B
 
-    # 1. DISW POC — explicit workstream, title keyword (POC/RCA PoC), or
-    #    Chandan/Sanjay as participant (regardless of workstream — these names
-    #    are the POC signal even when the workstream is cross-stream or SI RCA)
+    # 1. DI-SW RCA PoC / migration work — billed to DISW since 2026-12-08 (the internally
+    #    funded DISW POC project closed). No participant rule: Colin also does SI RCA design.
     if any(kw in ws_lower for kw in _DISW_POC_WORKSTREAMS):
-        return ROW_DISW_POC
-    if _DISW_POC_PARTICIPANTS & participants_lower:
-        return ROW_DISW_POC
+        return ROW_DISW
     if _DISW_POC_TITLE_KW.search(meta.title):
-        return ROW_DISW_POC
+        return ROW_DISW
 
     # 2. DISW — workstream prefix or title keyword
     if _DISW_WORKSTREAM_PREFIX.match(ws_lower):
@@ -237,9 +234,9 @@ def _classify(meta: _FileMeta) -> str:
     if _ADMIN_TITLE_KW.search(meta.title):
         return ROW_ADMIN
 
-    # 5. SI RCA — everything else Siemens (cross-stream, SI*, Siemens All*, etc.)
-    #    Also catches unclassified / unknown — fail toward SI RCA
-    return ROW_SI_RCA
+    # 5. Z-Project Support (SI RCA, non-billable) — everything else Siemens
+    #    (cross-stream, SI*, Siemens All*, etc.). Also catches unclassified / unknown.
+    return ROW_Z_PROJECT
 
 
 def _duration(meta: _FileMeta) -> int:
@@ -315,8 +312,8 @@ _CLIENT_FORBIDDEN = re.compile(
 )
 
 _ROW_SCOPE = {
-    ROW_SI_RCA: (
-        "SCOPE: this entry is for the Smart Infrastructure (SI) RCA program only. Many source meetings "
+    ROW_Z_PROJECT: (
+        "SCOPE: this entry is for non-billable Smart Infrastructure (SI) RCA program support only. Many source meetings "
         "are mixed-topic. Include ONLY SI RCA work (BuildingX, DocGen, SI pricing/quote scaling, "
         "translation, UC0-UC3, SIT/E2E readiness, Design Board). OMIT anything about the DI-SW PoC, "
         "DI-SW/EDA/GSCS, BRE-limit PoC workarounds, account pipeline, and SX-PRD/subscription management."
@@ -328,15 +325,13 @@ _ROW_SCOPE = {
         "DI-SW, and SX-PRD."
     ),
     ROW_DISW: (
-        "SCOPE: this entry is for Digital Industries Software (DI-SW) only. OMIT SI RCA work and "
+        "SCOPE: this entry is for Digital Industries Software (DI-SW) only, including the DI-SW RCA "
+        "proof-of-concept and CPQ-to-RCA migration work. OMIT SI RCA work and "
         "SX-PRD/SX-MP subscription management (billed to Presales)."
-    ),
-    ROW_DISW_POC: (
-        "SCOPE: DI-SW RCA proof-of-concept only. OMIT SI RCA work and SX-PRD/subscription management."
     ),
 }
 
-_CLIENT_ROWS = {ROW_DISW, ROW_DISW_POC, ROW_SI_RCA, ROW_SI_B, ROW_PRESALES}
+_CLIENT_ROWS = {ROW_DISW, ROW_SI_B, ROW_PRESALES}
 
 
 def _compress(entries: list[_FileMeta], system: str, model: str, client_row: bool = False) -> str:
@@ -577,7 +572,7 @@ def run_timecard(target_date: Optional[date] = None) -> int:
 
     # Key accomplishments: pull from non-admin, non-empty cells
     accomplishments = []
-    for row in [ROW_DISW, ROW_DISW_POC, ROW_PRESALES, ROW_SI_RCA, ROW_SI_B]:
+    for row in [ROW_DISW, ROW_PRESALES, ROW_SI_B]:
         for d in week_days:
             cell = output_rows[row][d]
             if cell and cell != "—" and not cell.startswith("*(cal only)*"):

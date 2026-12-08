@@ -179,7 +179,7 @@ Every program folder in SiemensRCAGov has a `STATUS.md`. The program pulse sweep
 ---
 program: SI-RCA                          # machine key — must match §4 table exactly
 label: "Siemens SI — Revenue Cloud Advanced (SherpaX)"
-timecard_row: "Competency Center / SI RCA"
+timecard_row: "Z-Project Support"
 last_updated: "2026-10-13"               # set by sweep on each run
 last_analyzed_file: "2026-10-13T09-30-00 - ...  [ANALYZED].txt"  # watermark
 ---

@@ -15,6 +15,7 @@ VENV_PYTHON="$HOME/.venvs/transcript-analyzer/bin/python"
 LOG_DIR="$HOME/Library/Logs"
 LOG_FILE="$LOG_DIR/transcript-analyzer.log"
 LAST_RUN="$LOG_DIR/transcript-analyzer-last.log"
+NOTIFY="$(cd "$(dirname "$0")" && pwd)/notify.sh"
 
 mkdir -p "$LOG_DIR"
 
@@ -65,13 +66,8 @@ if [[ -n "$SUMMARY" ]]; then
                 BODY="$FAIL_DETAILS"
             fi
         fi
-        # AppleScript embeds the body inside double quotes — escape backslashes
-        # and quotes so filenames with punctuation don't break the call.
-        BODY_ESC=$(printf '%s' "$BODY" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-        TITLE_ESC=$(printf '%s' "$TITLE" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-        # osascript may silently fail if notification permission isn't granted;
-        # don't make that a fatal error.
-        osascript -e "display notification \"$BODY_ESC\" with title \"$TITLE_ESC\"" || true
+        # Clicking opens this run's output (bin/notify.sh; never fatal).
+        "$NOTIFY" "$TITLE" "$BODY" "$LAST_RUN" "" "transcript-analyzer"
     fi
 
     # Triage alert notification — separate, more urgent banner when this run
@@ -81,10 +77,10 @@ if [[ -n "$SUMMARY" ]]; then
     ALERT_COUNT="${ALERT_COUNT:-0}"
     if [[ "$ALERT_COUNT" -gt 0 ]]; then
         ALERT_BODY="$ALERT_COUNT item$([ "$ALERT_COUNT" -gt 1 ] && echo 's require' || echo ' requires') your attention. Open the dashboard or run /morning-brief."
-        ALERT_BODY_ESC=$(printf '%s' "$ALERT_BODY" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-        osascript -e "display notification \"$ALERT_BODY_ESC\" with title \"⚠ Triage Alert\" sound name \"Basso\"" || true
+        # Clicking opens the dashboard (only answers if `python -m analyzer ui` is running).
+        "$NOTIFY" "⚠ Triage Alert" "$ALERT_BODY" "http://localhost:7070" "Basso" "transcript-analyzer-triage"
     fi
 else
     # No summary line means the script crashed before completion. Always notify.
-    osascript -e "display notification \"Run did not complete cleanly. Check ~/Library/Logs/transcript-analyzer.log\" with title \"Transcript Analyzer — error\"" || true
+    "$NOTIFY" "Transcript Analyzer — error" "Run did not complete cleanly. Click to open the log." "$LOG_FILE" "Basso" "transcript-analyzer"
 fi

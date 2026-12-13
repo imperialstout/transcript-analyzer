@@ -31,8 +31,5 @@ fi
 TITLE="Morning Brief"
 BODY="Run /morning-brief to triage today's program items${ITEM_COUNT}."
 
-# Escape for AppleScript embedding
-BODY_ESC=$(printf '%s' "$BODY" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-TITLE_ESC=$(printf '%s' "$TITLE" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-
-osascript -e "display notification \"$BODY_ESC\" with title \"$TITLE_ESC\" sound name \"Basso\"" || true
+# Clicking opens the latest Daily Pulse, when there is one (bin/notify.sh).
+"$(cd "$(dirname "$0")" && pwd)/notify.sh" "$TITLE" "$BODY" "$LATEST_PULSE" "Basso" "morning-brief"

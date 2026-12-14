@@ -199,39 +199,54 @@ _MODE_LABELS = {
 }
 
 
+def _index_files(*roots: Path) -> dict[str, Path]:
+    """Map NFC-normalized filename -> path across each root and its subfolders.
+
+    One walk replaces a per-row search; NFC-normalizing both sides absorbs the
+    macOS NFD / Drive NFC filename mismatch. First root wins on collisions.
+    """
+    import os as _os
+    import unicodedata
+    idx: dict[str, Path] = {}
+    for root in roots:
+        for _dir, _, _files in _os.walk(root):
+            for f in _files:
+                idx.setdefault(unicodedata.normalize("NFC", f), Path(_dir) / f)
+    return idx
+
+
 def _analyzed_files() -> list[dict]:
+    import unicodedata
     from .config import CONFIG
     from .manifest import load as load_manifest
     from .program_pulse import classify_program
     manifest = load_manifest()
     overrides = _load_program_overrides()
     rows = []
+    analyzed_idx = _index_files(CONFIG.analyzed_path)
+    source_idx = _index_files(
+        CONFIG.processed_path, CONFIG.notes_processed_path, CONFIG.docs_processed_path
+    )
     for src, entry in sorted(manifest.items(), key=lambda x: x[1].get("analyzed_at", ""), reverse=True):
         if src.startswith("plaud:"):
             continue
         output = entry.get("output_filename", "")
         # Compute program: override wins, else classify from the Analyzed/ file
         program = overrides.get(output, "")
-        if not program and output:
+        out_path = analyzed_idx.get(unicodedata.normalize("NFC", output)) if output else None
+        src_path = source_idx.get(unicodedata.normalize("NFC", src))
+        if not program and out_path:
             try:
-                fpath = CONFIG.analyzed_path / output
-                if not fpath.exists():
-                    # rglob() treats [...] as a character class — walk manually
-                    import os as _os
-                    archive_root = CONFIG.analyzed_path / "_Archive"
-                    for _dir, _, _files in _os.walk(archive_root):
-                        if output in _files:
-                            fpath = Path(_dir) / output
-                            break
-                if fpath.exists():
-                    program = classify_program(fpath)
-                    if program == "_admin":
-                        program = ""
+                program = classify_program(out_path)
+                if program == "_admin":
+                    program = ""
             except Exception:
                 program = ""
         rows.append({
             "source": src,
             "output": output,
+            "output_path": str(out_path) if out_path else "",
+            "source_path": str(src_path) if src_path else "",
             "shareable": entry.get("shareable_filename", ""),
             "category": entry.get("category") or entry.get("prompt_key", ""),
             "model": entry.get("model", ""),
@@ -269,6 +284,8 @@ def _analyzed_files() -> list[dict]:
             rows.append({
                 "source": fname,
                 "output": fname,
+                "output_path": str(fpath),
+                "source_path": "",
                 "shareable": "",
                 "category": category,
                 "model": "",
@@ -1470,18 +1487,18 @@ _HOME_BODY = """\
   <table id="files-table">
     <thead>
       <tr>
-        <th>Date</th><th>Source</th><th>Category</th><th>Project</th><th>Model</th><th>Cost</th><th>Shareable</th>
+        <th>Date</th><th>Analysis</th><th>Category</th><th>Project</th><th>Model</th><th>Cost</th><th>Shareable</th><th></th>
       </tr>
     </thead>
     <tbody id="files-tbody">
     {% for r in rows %}
-    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.category }} {{ r.program }}">
+    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.source }} {{ r.category }} {{ r.program }}">
       <td class="ta-muted" style="white-space:nowrap">{{ r.analyzed_at[:10] }}</td>
       <td class="td-source">
-        {% if r.mode == "synthesis" %}
-          <a class="ta-quick-link" href="/open-file?path={{ analyzed_path }}/{{ r.output }}" title="{{ r.source }}">{{ r.output }}</a>
+        {% if r.output_path %}
+          <a class="ta-quick-link" href="/open-file?back=files&path={{ r.output_path|urlencode }}" title="Open analysis — {{ r.output_path }}">{{ r.output or r.source }}</a>
         {% else %}
-          <span title="{{ r.source }}">{{ r.output or r.source }}</span>
+          <span title="{{ r.source }} (analysis file not found)">{{ r.output or r.source }}</span>
         {% endif %}
       </td>
       <td>
@@ -1510,6 +1527,11 @@ _HOME_BODY = """\
       <td class="ta-muted">{{ r.model or "—" }}</td>
       <td class="ta-muted">${{ "%.3f"|format(r.cost) }}</td>
       <td>{% if r.shareable %}<span style="color:var(--slds-g-color-success-2,#2e844a)">✓</span>{% else %}<span class="ta-muted">—</span>{% endif %}</td>
+      <td style="white-space:nowrap">
+        {% if r.source_path %}
+          <a class="ta-quick-link" href="/open-file?back=files&path={{ r.source_path|urlencode }}" title="Open source transcript — {{ r.source }}" aria-label="Open source transcript">transcript ↗</a>
+        {% endif %}
+      </td>
     </tr>
     {% endfor %}
     </tbody>
@@ -2939,6 +2961,8 @@ def create_app():
         path = request.args.get("path", "")
         if path:
             subprocess.run(["open", path], check=False)
+        if request.args.get("back") == "files":
+            return ("", 204)
         return redirect(url_for("settings", flash=f"Opened {Path(path).name}", ft="ok"))
 
     @app.get("/open-log")

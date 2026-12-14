@@ -215,6 +215,44 @@ def _index_files(*roots: Path) -> dict[str, Path]:
     return idx
 
 
+_HEAD_BYTES = 4096
+# str(path) -> (mtime, participants). The /files page lists ~860 rows, so each
+# analysis head is read once per mtime rather than on every page load.
+_PARTICIPANTS_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def _read_head(path: Path) -> str:
+    with open(path, "rb") as fh:
+        return fh.read(_HEAD_BYTES).decode("utf-8", errors="ignore")
+
+
+def _participants_for(path: Path | str) -> str:
+    """Comma-joined `participants:` from the analysis frontmatter, '' on any failure."""
+    from . import frontmatter
+    key = str(path)
+    try:
+        mtime = os.stat(key).st_mtime
+        cached = _PARTICIPANTS_CACHE.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        meta, _ = frontmatter.parse(_read_head(Path(key)))
+        raw = meta.get("participants")
+        if isinstance(raw, (list, tuple)):
+            value = ", ".join(str(p).strip() for p in raw if p is not None and str(p).strip())
+        elif raw is None:
+            value = ""
+        else:
+            value = str(raw).strip()
+    except Exception:
+        return ""
+    _PARTICIPANTS_CACHE[key] = (mtime, value)
+    return value
+
+
+def _is_archived(path: Path | str) -> bool:
+    return "_Archive" in Path(path).parts
+
+
 def _analyzed_files() -> list[dict]:
     import unicodedata
     from .config import CONFIG
@@ -246,6 +284,8 @@ def _analyzed_files() -> list[dict]:
             "source": src,
             "output": output,
             "output_path": str(out_path) if out_path else "",
+            "archived": _is_archived(out_path) if out_path else False,
+            "participants": _participants_for(out_path) if out_path else "",
             "source_path": str(src_path) if src_path else "",
             "shareable": entry.get("shareable_filename", ""),
             "category": entry.get("category") or entry.get("prompt_key", ""),
@@ -285,6 +325,8 @@ def _analyzed_files() -> list[dict]:
                 "source": fname,
                 "output": fname,
                 "output_path": str(fpath),
+                "archived": False,
+                "participants": "",
                 "source_path": "",
                 "shareable": "",
                 "category": category,
@@ -430,6 +472,10 @@ _HTML = """\
   }
   .ta-btn-destructive:hover { background: #a61c17; opacity: 1; }
   .ta-btn-sm { padding: 3px 8px; font-size: 11px; border-radius: var(--slds-g-radius-border-1, 0.125rem); }
+  .ta-btn-secondary[aria-pressed="true"] {
+    background: var(--slds-g-color-brand-2, #0176d3); color: #fff;
+    border-color: var(--slds-g-color-brand-2, #0176d3);
+  }
   .ta-btn:focus-visible, .ta-btn-secondary:focus-visible, .ta-btn-destructive:focus-visible {
     outline: 2px solid var(--slds-g-color-brand-2, #0176d3); outline-offset: 2px;
   }
@@ -542,6 +588,7 @@ _HTML = """\
   .ta-badge-expired   { background: #fef1f1; color: var(--slds-g-color-error-2, #c23934); }
   .ta-badge-dropped   { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); }
   .ta-badge-overdue   { background: #fef1f1; color: var(--slds-g-color-error-2, #c23934); border: 1px solid #fac9c9; font-weight: 700; }
+  .ta-badge-archived  { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); font-size: 10px; margin-left: 6px; vertical-align: 1px; }
 
   /* ── Job panel ── */
   #job-status {
@@ -951,6 +998,7 @@ _HTML = """\
   .slds-color-scheme_dark .ta-badge-deferred  { background: #2a2000; color: #cfaf3e; }
   .slds-color-scheme_dark .ta-badge-expired   { background: #3a1a1a; color: #f87171; }
   .slds-color-scheme_dark .ta-badge-dropped   { background: #2a2a2a; color: #888; }
+  .slds-color-scheme_dark .ta-badge-archived  { background: #2a2a2a; color: #888; }
   .slds-color-scheme_dark .ta-badge-overdue   { background: #3a1a1a; color: #f87171; border-color: #5a2e2e; }
 
   /* Flash messages */
@@ -1475,7 +1523,12 @@ _HOME_BODY = """\
   <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
     <h2 style="margin:0">Analyzed files — {{ rows|length }} total</h2>
     <div style="display:flex;align-items:center;gap:8px">
-      <input id="files-search" type="search" placeholder="Filter…" oninput="filesFilter()"
+      <div id="files-loc" role="group" aria-label="Show analyses by location" data-loc="{{ loc }}" style="display:inline-flex;gap:2px">
+        {% for key, label in (("root", "Root"), ("archived", "Archived"), ("all", "All")) %}
+        <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm" data-loc="{{ key }}" aria-pressed="{{ 'true' if loc == key else 'false' }}" onclick="filesSetLoc('{{ key }}')">{{ label }}</button>
+        {% endfor %}
+      </div>
+      <input id="files-search" type="search" aria-label="Filter analyzed files" placeholder="Filter…" oninput="filesFilter()"
              style="padding:3px 8px;font-size:12px;border:1px solid var(--slds-g-color-border-1,#e5e5e5);border-radius:4px;width:160px">
       <button class="ta-btn ta-btn-secondary ta-btn-sm" id="bulk-classify-btn" onclick="bulkClassify()" title="Auto-classify all unassigned files using the keyword classifier">
         Auto-classify unassigned
@@ -1492,11 +1545,12 @@ _HOME_BODY = """\
     </thead>
     <tbody id="files-tbody">
     {% for r in rows %}
-    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.source }} {{ r.category }} {{ r.program }}">
+    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.source }} {{ r.category }} {{ r.program }}" data-participants="{{ r.participants }}" data-archived="{{ '1' if r.archived else '0' }}">
       <td class="ta-muted" style="white-space:nowrap">{{ r.analyzed_at[:10] }}</td>
       <td class="td-source">
         {% if r.output_path %}
           <a class="ta-quick-link" href="/open-file?back=files&path={{ r.output_path|urlencode }}" title="Open analysis — {{ r.output_path }}">{{ r.output or r.source }}</a>
+          {% if r.archived %}<span class="ta-badge ta-badge-archived" title="In Analyzed/_Archive — consumed by a Daily/Weekly synthesis">archived</span>{% endif %}
         {% else %}
           <span title="{{ r.source }} (analysis file not found)">{{ r.output or r.source }}</span>
         {% endif %}
@@ -1561,12 +1615,24 @@ _HOME_BODY = """\
 </div>
 <script>
 (function() {
-  var _rows, _filtered, _page = 0, _perPage = 25;
+  var _rows, _filtered, _page = 0, _perPage = 25, _loc = 'all';
 
   function init() {
     _rows = Array.from(document.querySelectorAll('#files-tbody tr'));
-    _filtered = _rows;
-    render();
+    var grp = document.getElementById('files-loc');
+    if (grp) _loc = grp.dataset.loc || 'all';
+    applyFilters();
+  }
+
+  function applyFilters() {
+    var q = ((document.getElementById('files-search') || {}).value || '').toLowerCase();
+    _filtered = _rows.filter(function(r) {
+      if (_loc === 'root' && r.dataset.archived === '1') return false;
+      if (_loc === 'archived' && r.dataset.archived !== '1') return false;
+      if (!q) return true;
+      return ((r.dataset.search || '') + ' ' + (r.dataset.participants || '')).toLowerCase().includes(q);
+    });
+    _page = 0; render();
   }
 
   function render() {
@@ -1596,10 +1662,16 @@ _HOME_BODY = """\
     _perPage = parseInt(document.getElementById('files-per-page').value, 10);
     _page = 0; render();
   };
-  window.filesFilter = function() {
-    var q = (document.getElementById('files-search').value || '').toLowerCase();
-    _filtered = q ? _rows.filter(function(r) { return (r.dataset.search || '').toLowerCase().includes(q); }) : _rows;
-    _page = 0; render();
+  window.filesFilter = applyFilters;
+  window.filesSetLoc = function(loc) {
+    _loc = loc;
+    document.querySelectorAll('#files-loc button').forEach(function(b) {
+      b.setAttribute('aria-pressed', b.dataset.loc === loc ? 'true' : 'false');
+    });
+    var u = new URL(window.location.href);
+    u.searchParams.set('loc', loc);
+    history.replaceState(null, '', u);
+    applyFilters();
   };
 
   window.bulkClassify = function() {
@@ -2758,6 +2830,9 @@ def create_app():
         rows = _analyzed_files()
         flash = request.args.get("flash", "")
         flash_type = request.args.get("ft", "ok")
+        loc = request.args.get("loc", "all")
+        if loc not in ("root", "archived", "all"):
+            loc = "all"
         with _job_lock:
             job_running = bool(_job and not _job["done"])
             job_label = _MODE_LABELS.get(_job["mode"], "job") if _job else ""
@@ -2768,6 +2843,7 @@ def create_app():
         return _render(
             _HOME_BODY,
             page="home",
+            loc=loc,
             rows=rows,
             programs=_get_programs(),
             total_cost=_total_cost(rows),

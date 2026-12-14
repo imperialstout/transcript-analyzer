@@ -13,12 +13,24 @@ from pathlib import Path
 
 import pytest
 
-from analyzer import brief_state, claude_cli, notes_intake
+from analyzer import brief_state, claude_cli, file_tags, frontmatter, notes_intake
 from analyzer import config as cfg_mod
 
 from conftest import CANNED_ANALYSIS, CANNED_DOCUMENT, CANNED_REFERENCE, CANNED_SHAREABLE
 
 SRC_NAME = "2026-05-04T09-00-00 - Weekly Design Sync.txt"
+
+
+def with_identity(text: str, key: str) -> str:
+    """`text` with the two identity lines the pipeline now appends to frontmatter.
+
+    Plain string insertion before the closing `---` (the first `\\n---\\n`), so the
+    expectation is independent of `identity.stamp`.
+    """
+    lines = f"\nsource_file: {key}\nanalysis_id: {file_tags.analysis_id(key)}\n---\n"
+    return text.replace("\n---\n", lines, 1)
+
+
 ANALYZED_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2} - Weekly Design Sync - 2026-05-04 \[ANALYZED\]\.txt$"
 )
@@ -82,7 +94,7 @@ class TestTranscriptHappyPath:
         assert len(files) == 1
         assert ANALYZED_RE.match(files[0].name), files[0].name
         text = files[0].read_text(encoding="utf-8")
-        assert text == CANNED_ANALYSIS
+        assert text == with_identity(CANNED_ANALYSIS, SRC_NAME)
         meta, _ = notes_intake.parse_frontmatter(text)
         assert str(meta["meeting_date"]) == "2026-05-04"
         assert meta["participants"] == ["Alice Example", "Bob Sample"]
@@ -95,7 +107,7 @@ class TestTranscriptHappyPath:
         shareables = workcall.analyzed_files("[SHAREABLE]")
         assert len(shareables) == 1
         assert SHAREABLE_RE.match(shareables[0].name), shareables[0].name
-        assert shareables[0].read_text(encoding="utf-8") == CANNED_SHAREABLE
+        assert shareables[0].read_text(encoding="utf-8") == with_identity(CANNED_SHAREABLE, SRC_NAME)
         # shares the exact stem of the internal file
         internal = workcall.analyzed_files()[0]
         assert shareables[0].name == internal.name.replace("[ANALYZED]", "[SHAREABLE]")
@@ -106,7 +118,7 @@ class TestTranscriptHappyPath:
         workcall.add_transcript()
         run_pipeline()
         (call,) = stub_claude.calls_of("redact")
-        assert CANNED_ANALYSIS in call.prompt
+        assert with_identity(CANNED_ANALYSIS, SRC_NAME) in call.prompt
         assert call.system == "REDACT INSTRUCTION BODY"
         assert call.model == "claude-sonnet-4-6"
 
@@ -478,7 +490,7 @@ class TestDocumentPass:
 
         (out,) = workcall.analyzed_files()
         assert re.match(r".* - Roadmap Overview - 2026-05-06 \[ANALYZED\]\.md$", out.name), out.name
-        assert out.read_text(encoding="utf-8") == CANNED_DOCUMENT
+        assert out.read_text(encoding="utf-8") == with_identity(CANNED_DOCUMENT, doc.name)
 
         assert stub_claude.kinds() == ["document", "reference", "redact"]
         (ref_call,) = stub_claude.calls_of("reference")
@@ -561,7 +573,7 @@ class TestNotesIntake:
         assert stub_claude.calls == []
         (out,) = workcall.analyzed_files()
         assert out.name.endswith("Design Notes - 2026-05-07 [ANALYZED].txt")
-        assert out.read_text(encoding="utf-8") == NOTE_TXT
+        assert out.read_text(encoding="utf-8") == with_identity(NOTE_TXT, "Design Notes.txt")
         assert not note.exists()
         assert (workcall.notes_processed / "2026-05" / "Design Notes.txt").exists()
         entry = workcall.manifest()["Design Notes.txt"]
@@ -583,6 +595,109 @@ class TestNotesIntake:
         note.write_text("just text", encoding="utf-8")
         assert run_pipeline() == 2
         assert note.exists() and workcall.manifest() == {}
+
+
+# ---------------------------------------------------------------------------
+# Identity stamping (source_file / analysis_id / filename-date reconcile)
+# ---------------------------------------------------------------------------
+
+class TestIdentityStamping:
+    DRIFT_NAME = "2026-05-11T09-00-00 - Example 1on1 - 2026-05-11.txt"  # canned model date: 05-04
+
+    def test_transcript_outputs_carry_identity_and_corrected_date(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        src = workcall.add_transcript(name=self.DRIFT_NAME)
+        assert run_pipeline() == 0
+        for tag in ("[ANALYZED]", "[SHAREABLE]"):
+            (out,) = workcall.analyzed_files(tag)
+            meta, _ = frontmatter.parse(out.read_text(encoding="utf-8"))
+            assert str(meta["meeting_date"]) == "2026-05-11", tag
+            assert str(meta["meeting_date_model"]) == "2026-05-04", tag
+            assert meta["source_file"] == src.name, tag
+            assert meta["analysis_id"] == file_tags.analysis_id(src.name), tag
+        assert "WARNING" in capsys.readouterr().err
+
+    def test_downstream_steps_see_the_stamped_text(self, workcall, stub_claude, run_pipeline):
+        src = workcall.add_transcript(name=self.DRIFT_NAME)
+        run_pipeline()
+        (call,) = stub_claude.calls_of("redact")
+        assert f"source_file: {src.name}" in call.prompt
+        assert "meeting_date: 2026-05-11" in call.prompt
+
+    def test_redactor_dropping_frontmatter_still_writes_shareable_with_warning(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        stub_claude.texts["redact"] = "## Summary\nRedacted body with no frontmatter at all.\n"
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        (out,) = workcall.analyzed_files("[SHAREABLE]")
+        assert out.read_text(encoding="utf-8") == stub_claude.texts["redact"]
+        assert "no frontmatter" in capsys.readouterr().err
+
+    def test_redactor_garbling_identity_is_restored(self, workcall, stub_claude, run_pipeline):
+        src = workcall.add_transcript(name=self.DRIFT_NAME)
+        run_pipeline()
+        (out,) = workcall.analyzed_files("[SHAREABLE]")
+        meta, _ = frontmatter.parse(out.read_text(encoding="utf-8"))
+        # CANNED_SHAREABLE has no identity fields and the model's 05-04 date.
+        assert meta["source_file"] == src.name
+        assert str(meta["meeting_date"]) == "2026-05-11"
+
+    def test_transcript_without_frontmatter_is_written_unstamped_with_warning(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        stub_claude.texts["analyze"] = "## Summary\nThe model forgot the frontmatter entirely.\n"
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        (out,) = workcall.analyzed_files()
+        assert out.read_text(encoding="utf-8") == stub_claude.texts["analyze"]
+        assert "no frontmatter" in capsys.readouterr().err
+
+    def test_document_analysis_is_stamped_without_date_override(self, workcall, stub_claude, run_pipeline):
+        doc = workcall.add_doc(name="Roadmap Overview 2026-05-09.md")  # canned doc date: 05-06
+        assert run_pipeline() == 0
+        (out,) = workcall.analyzed_files()
+        meta, _ = frontmatter.parse(out.read_text(encoding="utf-8"))
+        assert meta["source_file"] == doc.name
+        assert meta["analysis_id"] == file_tags.analysis_id(doc.name)
+        assert str(meta["meeting_date"]) == "2026-05-06"  # docs keep the model date
+        assert "meeting_date_model" not in meta
+        (shareable,) = workcall.analyzed_files("[SHAREABLE]")
+        smeta, _ = frontmatter.parse(shareable.read_text(encoding="utf-8"))
+        assert smeta["source_file"] == doc.name
+        assert str(smeta["meeting_date"]) == "2026-05-04"  # fixture's own date, untouched
+        assert "meeting_date_model" not in smeta
+
+    def test_reference_update_still_reads_the_reference_section(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        workcall.add_doc()
+        run_pipeline()
+        (ref_call,) = stub_claude.calls_of("reference")
+        assert "The synthetic program ships in three waves." in ref_call.prompt
+
+    def test_note_is_stamped_and_header_date_unchanged(self, workcall, stub_claude, run_pipeline):
+        (workcall.notes / "Design Notes 2026-05-20.txt").write_text(NOTE_TXT, encoding="utf-8")
+        assert run_pipeline() == 0
+        (out,) = workcall.analyzed_files()
+        meta, _ = frontmatter.parse(out.read_text(encoding="utf-8"))
+        assert str(meta["meeting_date"]) == "2026-05-07"      # user's date, NOT the filename's
+        assert "meeting_date_model" not in meta
+        assert meta["source_file"] == "Design Notes 2026-05-20.txt"
+        assert meta["analysis_id"] == file_tags.analysis_id("Design Notes 2026-05-20.txt")
+
+    def test_gemini_note_is_stamped(self, workcall, stub_claude, run_pipeline, monkeypatch):
+        body = "Jun 01, 2026\nExample Sync\n\nWorkstream: SI RCA\nMeeting Type: internal-sync\nSummary text.\n"
+        src = workcall.notes / "Example Sync.md"
+        src.write_text(body, encoding="utf-8")
+        entry = notes_intake._file_summary_body(src, body)
+        assert entry is not None
+        (out,) = workcall.analyzed_files()
+        meta, _ = frontmatter.parse(out.read_text(encoding="utf-8"))
+        assert str(meta["meeting_date"]) == "2026-06-01"
+        assert meta["source_file"] == "Example Sync.md"
+        assert meta["analysis_id"] == file_tags.analysis_id("Example Sync.md")
 
 
 # ---------------------------------------------------------------------------

@@ -77,6 +77,9 @@ class Config:
     # Fed to the analyzer so it can normalize mangled terms from Gemini, Teams,
     # Slack, and other auto-transcription sources. Best-effort.
     vocabulary_path: Path
+    # Sidecar tag store keyed by analysis_id (scope/tags/speaker overrides).
+    # Human-editable JSON in Drive; the pipeline only reads it. See file_tags.py.
+    file_tags_path: Path
     manifest_path: Path
     anthropic_api_key: str
     default_prompt_key: str
@@ -121,6 +124,7 @@ CONFIG = Config(
     context_brief_path=_path("CONTEXT_BRIEF_PATH", f"{_DRIVE_BASE}/Program_Context_Brief.md"),
     rolodex_path=_path("ROLODEX_PATH", f"{_DRIVE_BASE}/04_people_rolodex.md"),
     vocabulary_path=_path("VOCABULARY_PATH", f"{_DRIVE_BASE}/05_vocabulary.md"),
+    file_tags_path=_path("FILE_TAGS_PATH", f"{_DRIVE_BASE}/file-tags.json"),
     manifest_path=_path("MANIFEST_PATH", str(_REPO_ROOT / ".processed.json")),
     anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
     default_prompt_key=os.environ.get("DEFAULT_PROMPT_KEY", "A2"),

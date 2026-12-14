@@ -37,7 +37,7 @@ for _name in list(os.environ):
         "DRIVE_BASE", "CALL_TRANSCRIPTS_PATH", "PROCESSED_PATH", "ANALYZED_PATH",
         "NOTES_PATH", "NOTES_PROCESSED_PATH", "DOCS_PATH", "DOCS_PROCESSED_PATH",
         "DOCS_UNSUPPORTED_PATH", "PROMPT_LIBRARY_PATH", "CONTEXT_BRIEF_PATH",
-        "ROLODEX_PATH", "VOCABULARY_PATH", "MANIFEST_PATH", "ANTHROPIC_API_KEY",
+        "ROLODEX_PATH", "VOCABULARY_PATH", "FILE_TAGS_PATH", "MANIFEST_PATH", "ANTHROPIC_API_KEY",
         "SHARED_FOLDER_URL", "PLAUD_ENABLED", "CLAUDE_EXTRA_ARGS", "CLAUDE_BIN",
     }:
         del os.environ[_name]
@@ -290,7 +290,7 @@ _CONFIG_FIELDS = (
     "call_transcripts_path", "processed_path", "analyzed_path", "notes_path",
     "notes_processed_path", "docs_path", "docs_processed_path", "docs_unsupported_path",
     "prompt_library_path", "context_brief_path", "rolodex_path", "vocabulary_path",
-    "manifest_path", "backend", "claude_bin", "routing_profile", "shareable_enabled",
+    "file_tags_path", "manifest_path", "backend", "claude_bin", "routing_profile", "shareable_enabled",
     "plaud_enabled", "model_override", "models", "default_prompt_key", "anthropic_api_key",
 )
 
@@ -335,6 +335,7 @@ def workcall(tmp_path, monkeypatch):
         context_brief_path=w.root / "Program_Context_Brief.md",
         rolodex_path=w.root / "04_people_rolodex.md",       # absent on purpose
         vocabulary_path=w.root / "05_vocabulary.md",         # absent on purpose
+        file_tags_path=w.root / "file-tags.json",             # absent on purpose
         manifest_path=w.manifest_path,
         backend="claude-cli",
         claude_bin=sys.executable,      # any real executable satisfies shutil.which()

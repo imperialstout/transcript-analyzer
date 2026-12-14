@@ -27,8 +27,15 @@ _TRAILING_DATE = re.compile(r"\s*-?\s*\d{4}-\d{2}-\d{2}\s*$")
 _UNDERSCORE_DATE = re.compile(r"\d{4}_\d{2}_\d{2}")
 
 
-def _extract_meeting_date(transcript_filename: str) -> date:
-    m = _DATE.search(transcript_filename)
+def source_date(name: str) -> date | None:
+    """The date a source filename carries, or None if it carries none.
+
+    Lets callers tell "the filename has a date" from "no date at all", which
+    `_extract_meeting_date` can't (it falls back to today()). Looks at the
+    basename only so a dated parent directory never leaks in.
+    """
+    name = Path(name).name
+    m = _DATE.search(name)
     if m:
         try:
             return datetime.strptime(m.group(0), "%Y-%m-%d").date()
@@ -39,13 +46,30 @@ def _extract_meeting_date(transcript_filename: str) -> date:
     # so the hyphen search above misses it and we'd otherwise fall back to today()
     # — which is exactly the late-download bug. Try the underscore form before
     # giving up.
-    m = _UNDERSCORE_DATE.search(transcript_filename)
+    m = _UNDERSCORE_DATE.search(name)
     if m:
         try:
             return datetime.strptime(m.group(0), "%Y_%m_%d").date()
         except ValueError:
             pass
-    return date.today()
+    return None
+
+
+def has_conflicting_dates(name: str) -> bool:
+    """True if the basename carries two or more *different* dates.
+
+    A range canvas (`2026-11-04 to 2026-11-09 …`) or a late download (run-stamp
+    plus the real meeting date) has no single authoritative date, so callers
+    must not let the filename override the model.
+    """
+    name = Path(name).name
+    found = set(_DATE.findall(name))
+    found.update(t.replace("_", "-") for t in _UNDERSCORE_DATE.findall(name))
+    return len(found) > 1
+
+
+def _extract_meeting_date(transcript_filename: str) -> date:
+    return source_date(transcript_filename) or date.today()
 
 
 def _original_title(transcript_filename: str) -> str:

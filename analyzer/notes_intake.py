@@ -39,6 +39,7 @@ import yaml
 
 from . import filesystem as fs
 from . import filing
+from . import identity
 from . import manifest
 from .config import CONFIG
 
@@ -381,6 +382,22 @@ def _process_md(src: Path, drive_service=None) -> dict | None:
 # ---- shared summary-body filing (.gdoc + .md) ---------------------------
 
 
+def _stamp_note(text: str, src_name: str) -> str:
+    """Stamp identity fields; the note's own date is authoritative, so no reconcile.
+
+    Never raises -- a stamping problem must not fail a note that parsed fine.
+    """
+    try:
+        return identity.stamp(text, src_name, reconcile_date=False).text
+    except Exception as e:
+        print(
+            f"  [notes] {src_name}: identity stamp failed "
+            f"({type(e).__name__}: {e}); filing unstamped",
+            file=sys.stderr,
+        )
+        return text
+
+
 def _file_summary_body(src: Path, body: str) -> dict | None:
     """File a parsed summary body into Analyzed/. Shared by `.gdoc` and `.md`.
 
@@ -447,7 +464,7 @@ def _file_summary_body(src: Path, body: str) -> dict | None:
     )
 
     try:
-        fs.write_text(output_path, output_text)
+        fs.write_text(output_path, _stamp_note(output_text, src.name))
         fs.move_to_processed(
             src, meeting_date, processed_root=CONFIG.notes_processed_path
         )
@@ -558,7 +575,7 @@ def _process_txt(src: Path) -> dict | None:
     output_path = CONFIG.analyzed_path / output_filename
 
     try:
-        fs.write_text(output_path, full_text)
+        fs.write_text(output_path, _stamp_note(full_text, src.name))
         fs.move_to_processed(
             src, meeting_date, processed_root=CONFIG.notes_processed_path
         )

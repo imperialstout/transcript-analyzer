@@ -11,6 +11,7 @@ from . import config as cfg_mod
 from . import drive_client
 from . import filesystem as fs
 from . import filing
+from . import identity
 from . import manifest
 from . import notes_intake
 from . import plaud_intake
@@ -62,6 +63,32 @@ def _update_program_reference(reference_updates_section: str) -> None:
     updated = claude_cli.result_text(data)
     if updated.strip():
         fs.write_program_reference(updated)
+
+
+def _stamp_identity(
+    text: str, manifest_key: str, label: str, *, reconcile_date: bool = True
+) -> str:
+    """Stamp identity fields into `text`; on any problem return it unchanged.
+
+    Never raises: the analysis is already paid for, so a stamping failure must
+    not fail-close the file.
+    """
+    try:
+        result = identity.stamp(text, manifest_key, reconcile_date=reconcile_date)
+    except Exception as e:
+        print(
+            f"  WARNING: {label} {manifest_key}: identity stamp failed "
+            f"({type(e).__name__}: {e}); writing unstamped",
+            file=sys.stderr,
+        )
+        return text
+    if not result.has_block:
+        print(
+            f"  WARNING: {label} {manifest_key}: no frontmatter block found; "
+            f"writing unstamped",
+            file=sys.stderr,
+        )
+    return result.text
 
 
 def _extract_reference_updates(analysis_text: str) -> str:
@@ -312,7 +339,10 @@ def _main_locked(cfg, force: bool) -> int:
                     doc.name, extension=".md"
                 )
                 output_path = cfg.analyzed_path / output_filename
-                fs.write_text(output_path, analysis_text)
+                stamped_text = _stamp_identity(
+                    analysis_text, doc.name, "doc analysis", reconcile_date=False
+                )
+                fs.write_text(output_path, stamped_text)
                 print(
                     f"  [doc {i}/{len(pending_docs)}] {doc.name} → {output_filename} "
                     f"({duration:.1f}s)"
@@ -340,9 +370,12 @@ def _main_locked(cfg, force: bool) -> int:
                 if cfg.shareable_enabled:
                     try:
                         shareable_text = redactor.redact(
-                            analysis_text,
+                            stamped_text,
                             model=cfg.redaction_model,
                             instruction=prompt_library.get("REDACT"),
+                        )
+                        shareable_text = _stamp_identity(
+                            shareable_text, doc.name, "shareable", reconcile_date=False
                         )
                         shareable_name = filing.shareable_filename(output_filename)
                         fs.write_text(cfg.analyzed_path / shareable_name, shareable_text)
@@ -463,7 +496,8 @@ def _main_locked(cfg, force: bool) -> int:
 
             output_filename, meeting_date = filing.build_output_filename(src.name)
             output_path = cfg.analyzed_path / output_filename
-            fs.write_text(output_path, result.text)
+            analysis_text = _stamp_identity(result.text, src.name, "analysis")
+            fs.write_text(output_path, analysis_text)
 
             # Shareable redaction pass — BEST-EFFORT by design. The internal
             # analysis is the primary artifact and already paid for, so a
@@ -473,10 +507,11 @@ def _main_locked(cfg, force: bool) -> int:
             if cfg.shareable_enabled:
                 try:
                     shareable_text = redactor.redact(
-                        result.text,
+                        analysis_text,
                         model=cfg.redaction_model,
                         instruction=redact_instruction,
                     )
+                    shareable_text = _stamp_identity(shareable_text, src.name, "shareable")
                     shareable_name = filing.shareable_filename(output_filename)
                     fs.write_text(cfg.analyzed_path / shareable_name, shareable_text)
                 except Exception as e:
@@ -503,7 +538,7 @@ def _main_locked(cfg, force: bool) -> int:
             # Urgent signal extraction — BEST-EFFORT. Regex-scans the analysis for
             # Brad-directed action items and writes them to brief-state as urgent
             # inbox candidates so the UI can surface them without waiting for the pulse.
-            urgent_count = alerts.extract_from_file(result.text, output_filename)
+            urgent_count = alerts.extract_from_file(analysis_text, output_filename)
             if urgent_count:
                 print(f"  [{i}/{n}] {urgent_count} urgent candidate(s) extracted")
 

@@ -110,6 +110,52 @@ def test_extract_gemini_style_month_name_is_not_parsed(frozen_today):
     assert filing._extract_meeting_date("Daily Slack Summary - June 22, 2026.md") == TODAY
 
 
+# ---- source_date ----------------------------------------------------------
+
+DATED_SOURCE_NAMES = [
+    ("2026-04-28T10:04:27Z - 2026-04-28 10:04:27 - Weekly Sync.txt", date(2026, 4, 28)),
+    ("2026-04-28T10-04-27 - 2026-04-28 10-04-27 - Weekly Sync.txt", date(2026, 4, 28)),
+    ("Weekly Sync - 2026_06_22 09_30 CDT - Notes by Gemini.md", date(2026, 6, 22)),
+    ("x 2026-04-28 y 2026-05-01.txt", date(2026, 4, 28)),
+    ("2026_01_01 and 2026-02-02.txt", date(2026, 2, 2)),
+    ("2026-13-45 2026_06_22.txt", date(2026, 6, 22)),
+]
+
+
+@pytest.mark.parametrize("name,expected", DATED_SOURCE_NAMES)
+def test_source_date_returns_the_date_the_name_carries(name, expected):
+    assert filing.source_date(name) == expected
+
+
+@pytest.mark.parametrize("name,_expected", DATED_SOURCE_NAMES)
+def test_source_date_agrees_with_extract_meeting_date_when_dated(name, _expected):
+    assert filing.source_date(name) == filing._extract_meeting_date(name)
+
+
+def test_source_date_returns_a_date_not_a_datetime():
+    result = filing.source_date("Weekly Sync - 2026-04-28.txt")
+    assert type(result) is date
+
+
+def test_source_date_none_when_no_date_but_extract_still_falls_back_to_today(frozen_today):
+    assert filing.source_date("Plain Title.txt") is None
+    assert filing._extract_meeting_date("Plain Title.txt") == TODAY
+
+
+def test_source_date_none_for_month_name_dates():
+    assert filing.source_date("Daily Slack Summary - June 22, 2026.md") is None
+
+
+def test_source_date_none_when_only_token_is_invalid():
+    assert filing.source_date("Bad 2026-13-45.txt") is None
+    assert filing.source_date("Bad 2026_13_45.txt") is None
+
+
+def test_source_date_ignores_dated_directory_in_path():
+    assert filing.source_date("/x/2026-01-01/Plain Title.txt") is None
+    assert filing.source_date("/x/2026-01-01/Weekly - 2026-04-28.txt") == date(2026, 4, 28)
+
+
 # ---- shareable_filename ---------------------------------------------------
 
 
@@ -150,3 +196,12 @@ def test_core_title_keeps_trailing_date_that_original_title_strips():
 def test_core_title_does_not_sanitise_path_separators():
     assert fs._core_title("a/b\\c - 2026-05-01.txt") == "b\\c - 2026-05-01"
     assert filing._original_title("a/b\\c - 2026-05-01.txt") == "b_c"
+
+
+def test_has_conflicting_dates():
+    assert filing.has_conflicting_dates("2026-11-04 to 2026-11-09 Slack Canvas.md")
+    assert filing.has_conflicting_dates("2026-06-22T08-00-00Z - Sync - 2026-06-16.txt")
+    assert filing.has_conflicting_dates("x - 2026_06_22 09_30 - 2026-06-16.md")
+    assert not filing.has_conflicting_dates("2026-12-11 - Title - 2026-12-11.txt")
+    assert not filing.has_conflicting_dates("2026-06-22 Slack Canvas.md")
+    assert not filing.has_conflicting_dates("/x/2026-01-01/Plain Title.txt")

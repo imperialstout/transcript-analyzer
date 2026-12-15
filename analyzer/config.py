@@ -105,6 +105,12 @@ class Config:
     plaud_enabled: bool
     plaud_days: int
     plaud_bin: str
+    # Calendar titles/accounts (comma-separated PERSONAL_CALENDARS) whose events
+    # mark a recording as personal; bin/resolve_speakers.py skips those files.
+    personal_calendars: list[str]
+    # The reader's own name (SELF_NAME), excluded from calendar-based speaker
+    # resolution. Empty by default: the repo is public, so each machine's .env sets it.
+    self_name: str
     # Extra args appended to every `claude -p` call — primarily to disable tool
     # use so the run is pure single-turn text generation. Flag names vary by CLI
     # version; override via CLAUDE_EXTRA_ARGS (shell-quoted) without a code edit.
@@ -163,6 +169,10 @@ CONFIG = Config(
     plaud_enabled=_bool("PLAUD_ENABLED", False),
     plaud_days=int(os.environ.get("PLAUD_DAYS", "1")),
     plaud_bin=os.environ.get("PLAUD_BIN", "plaud"),
+    personal_calendars=[
+        t.strip() for t in os.environ.get("PERSONAL_CALENDARS", "").split(",") if t.strip()
+    ],
+    self_name=os.environ.get("SELF_NAME", "").strip(),
     claude_extra_args=shlex.split(
         os.environ.get("CLAUDE_EXTRA_ARGS", '--allowed-tools ""')
     ),

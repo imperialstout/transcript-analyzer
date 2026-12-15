@@ -38,7 +38,7 @@ for _name in list(os.environ):
         "NOTES_PATH", "NOTES_PROCESSED_PATH", "DOCS_PATH", "DOCS_PROCESSED_PATH",
         "DOCS_UNSUPPORTED_PATH", "PROMPT_LIBRARY_PATH", "CONTEXT_BRIEF_PATH",
         "ROLODEX_PATH", "VOCABULARY_PATH", "FILE_TAGS_PATH", "MANIFEST_PATH", "ANTHROPIC_API_KEY",
-        "SHARED_FOLDER_URL", "PLAUD_ENABLED", "CLAUDE_EXTRA_ARGS", "CLAUDE_BIN",
+        "SHARED_FOLDER_URL", "PLAUD_ENABLED", "PERSONAL_CALENDARS", "SELF_NAME", "CLAUDE_EXTRA_ARGS", "CLAUDE_BIN",
     }:
         del os.environ[_name]
 os.environ["BACKEND"] = "claude-cli"
@@ -299,7 +299,7 @@ _CONFIG_FIELDS = (
     "notes_processed_path", "docs_path", "docs_processed_path", "docs_unsupported_path",
     "prompt_library_path", "context_brief_path", "rolodex_path", "vocabulary_path",
     "file_tags_path", "manifest_path", "backend", "claude_bin", "routing_profile", "shareable_enabled",
-    "plaud_enabled", "model_override", "models", "default_prompt_key", "anthropic_api_key",
+    "plaud_enabled", "personal_calendars", "self_name", "model_override", "models", "default_prompt_key", "anthropic_api_key",
 )
 
 

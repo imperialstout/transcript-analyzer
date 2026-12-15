@@ -142,6 +142,72 @@ def set(aid: str, **fields) -> dict:  # noqa: A001 - public API name per the sto
     return copy.deepcopy(record)
 
 
+# --- manual tags ---------------------------------------------------------------
+
+# Derived tags (person:/type:/program:/scope:) are computed by the UI at render
+# time; a manual tag in one of these namespaces would be indistinguishable.
+RESERVED_TAG_NAMESPACES = frozenset({"person", "type", "program", "scope"})
+MAX_TAG_LEN = 40
+MAX_TAGS = 20
+_TAG_WS = re.compile(r"\s+")
+
+
+def normalize_tag(raw) -> str:
+    """Canonical manual tag: lowercase, whitespace runs -> '-', 1..40 chars.
+
+    Raises ValueError for empty/overlong input, commas (the UI's wire format is
+    comma-separated), and reserved derived-tag namespaces.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"tag must be a string, got {type(raw).__name__}")
+    tag = _TAG_WS.sub("-", raw.strip().lower())
+    if not tag:
+        raise ValueError("tag must not be empty")
+    if len(tag) > MAX_TAG_LEN:
+        raise ValueError(f"tag {tag[:MAX_TAG_LEN]}… is longer than {MAX_TAG_LEN} characters")
+    if "," in tag:
+        raise ValueError(f"tag {tag!r} must not contain a comma")
+    if ":" in tag and tag.split(":", 1)[0] in RESERVED_TAG_NAMESPACES:
+        raise ValueError(f"tag {tag!r} uses a reserved namespace ({tag.split(':', 1)[0]}:)")
+    return tag
+
+
+def normalize_tags(value) -> list[str]:
+    """Normalize a comma-separated string or a list; dedupe (first seen wins), max 20."""
+    if isinstance(value, str):
+        parts = [p for p in value.split(",") if p.strip()]
+    elif isinstance(value, list):
+        parts = value
+    else:
+        raise ValueError(f"tags must be a string or list, got {type(value).__name__}")
+    out: list[str] = []
+    for part in parts:
+        tag = normalize_tag(part)
+        if tag not in out:
+            out.append(tag)
+    if len(out) > MAX_TAGS:
+        raise ValueError(f"at most {MAX_TAGS} tags per file (got {len(out)})")
+    return out
+
+
+def vocabulary(tags: dict, exclude_aids=()) -> list[str]:
+    """Sorted unique manual tags across the store, skipping ``exclude_aids``.
+
+    The store is hand-editable, so malformed records/entries are ignored.
+    """
+    if not isinstance(tags, dict):
+        return []
+    skip = frozenset(exclude_aids)
+    found = {
+        t.strip()
+        for aid, rec in tags.items()
+        if aid not in skip and isinstance(rec, dict) and isinstance(rec.get("tags"), list)
+        for t in rec["tags"]
+        if isinstance(t, str) and t.strip()
+    }
+    return sorted(found)
+
+
 # --- scope resolution ----------------------------------------------------------
 
 _HEAD_CHARS = 16384  # frontmatter opens within 10 lines and closes within 80

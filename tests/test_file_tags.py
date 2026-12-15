@@ -237,3 +237,90 @@ def test_config_env_override_wins_over_drive_base(tmp_path):
     override = tmp_path / "elsewhere" / "tags.json"
     got = _config_path({"DRIVE_BASE": str(tmp_path / "Base"), "FILE_TAGS_PATH": str(override)})
     assert got == str(override)
+
+
+# --- manual tag normalization ------------------------------------------------
+
+@pytest.mark.parametrize("raw, want", [
+    ("design", "design"),
+    ("Design", "design"),
+    ("  Design   Review  ", "design-review"),
+    ("Q4\tplanning\nitem", "q4-planning-item"),
+    ("note:followup", "note:followup"),
+    ("x" * 40, "x" * 40),
+])
+def test_normalize_tag(raw, want):
+    assert file_tags.normalize_tag(raw) == want
+
+
+@pytest.mark.parametrize("bad", [
+    "", "   ", "x" * 41, None, 3, ["a"],
+    "person:bob", "Type:sync", "program:si-rca", "scope:personal", "SCOPE: siemens",
+    "a,b",
+])
+def test_normalize_tag_rejects(bad):
+    with pytest.raises(ValueError):
+        file_tags.normalize_tag(bad)
+
+
+def test_normalize_tag_reserved_message_names_namespace():
+    with pytest.raises(ValueError, match="reserved"):
+        file_tags.normalize_tag("person:alice-example")
+
+
+@pytest.mark.parametrize("raw, want", [
+    ("a, B ,a", ["a", "b"]),
+    (["Foo", "foo", " FOO "], ["foo"]),
+    ("Design Review,budget,design review", ["design-review", "budget"]),
+    ("a,,b,", ["a", "b"]),
+    ("", []),
+    ("  ", []),
+    ([], []),
+    (["b", "a"], ["b", "a"]),          # first-seen order, not sorted
+])
+def test_normalize_tags(raw, want):
+    assert file_tags.normalize_tags(raw) == want
+
+
+def test_normalize_tags_cap():
+    twenty = [f"t{i}" for i in range(20)]
+    assert file_tags.normalize_tags(twenty) == twenty
+    assert file_tags.normalize_tags(twenty + ["t0"]) == twenty   # duplicates don't count
+    with pytest.raises(ValueError, match="20"):
+        file_tags.normalize_tags(twenty + ["t20"])
+
+
+@pytest.mark.parametrize("bad", ["ok,person:bob", ["ok", 3], ["ok", "x" * 41], None, 7])
+def test_normalize_tags_rejects(bad):
+    with pytest.raises(ValueError):
+        file_tags.normalize_tags(bad)
+
+
+def test_set_applies_no_tag_normalization(tags_path):
+    file_tags.set("abc", tags=["Raw Tag"])
+    assert file_tags.get("abc")["tags"] == ["Raw Tag"]
+
+
+# --- vocabulary --------------------------------------------------------------
+
+_VOCAB_STORE = {
+    "x": {"tags": ["b", "a"]},
+    "y": {"tags": ["a", "c"], "scope": "personal"},
+    "z": "garbage",
+    "w": {"tags": "not-a-list"},
+    "v": {"tags": ["ok", 3, "  ", None]},
+    "u": {"scope": "internal"},
+}
+
+
+def test_vocabulary_sorted_unique_and_tolerant():
+    assert file_tags.vocabulary(_VOCAB_STORE) == ["a", "b", "c", "ok"]
+
+
+def test_vocabulary_exclude_aids():
+    assert file_tags.vocabulary(_VOCAB_STORE, exclude_aids=["y", "v"]) == ["a", "b"]
+
+
+def test_vocabulary_empty_and_non_dict():
+    assert file_tags.vocabulary({}) == []
+    assert file_tags.vocabulary(None) == []

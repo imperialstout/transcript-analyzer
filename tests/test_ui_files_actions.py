@@ -128,8 +128,8 @@ class TestMenu:
         assert btn and 'aria-expanded="false"' in btn.group(0)
         assert re.search(r'aria-label="[^"]+"', btn.group(0))
         labels = _labels(_menu(row))
-        assert labels[:3] == ["Download transcript", "Open transcript", "Download analysis"]
-        assert [l.split()[0] for l in labels[3:]] == ["siemens", "internal", "other-client", "personal"]
+        assert labels[:4] == ["Download transcript", "Open transcript", "Download analysis", "Edit tags…"]
+        assert [l.split()[0] for l in labels[4:]] == ["siemens", "internal", "other-client", "personal"]
 
     def test_download_links_use_aid_not_paths(self, client, tree):
         menu = _menu(_row_html(client.get("/files").get_data(as_text=True), ROOT))

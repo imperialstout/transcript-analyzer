@@ -13,6 +13,7 @@ Routes:
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -281,6 +282,52 @@ def _period_badge_for(path: Path | str) -> tuple[str, str]:
     return value
 
 
+_MEETING_TYPE_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def _meeting_type_for(path: Path | str) -> str:
+    """`meeting_type:` from the analysis frontmatter, '' on any failure."""
+    from . import frontmatter
+    key = str(path)
+    try:
+        mtime = os.stat(key).st_mtime
+        cached = _MEETING_TYPE_CACHE.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        raw = frontmatter.parse(_read_head(Path(key)))[0].get("meeting_type")
+        if raw == 61:  # YAML 1.1 reads an unquoted `1:1` as base-60 int 61
+            raw = "1:1"
+        value = str(raw).strip() if raw is not None else ""
+    except Exception:
+        return ""
+    _MEETING_TYPE_CACHE[key] = (mtime, value)
+    return value
+
+
+_SLUG_RE = re.compile(r"[\W_]+")
+
+
+def _slug(text: str) -> str:
+    return _SLUG_RE.sub("-", text.lower()).strip("-")
+
+
+def _derived_tags(row: dict, meeting_type: str) -> list[str]:
+    """Render-time tags (never stored): person:/type:/program:/scope: tokens for the filter."""
+    out: list[str] = []
+    for name in (row.get("participants") or "").split(","):
+        slug = _slug(name)
+        if slug and f"person:{slug}" not in out:
+            out.append(f"person:{slug}")
+    mt = _slug(meeting_type or "")
+    if mt:
+        out.append(f"type:{mt}")
+    if row.get("program"):
+        out.append(f"program:{row['program']}")
+    if row.get("scope"):
+        out.append(f"scope:{row['scope']}")
+    return out
+
+
 def _is_archived(path: Path | str) -> bool:
     return "_Archive" in Path(path).parts
 
@@ -414,19 +461,40 @@ def _files_filter_args(source) -> dict:
 
 
 def _annotate_scope(rows: list[dict]) -> list[dict]:
-    """Add scope / scope_source to each analysis row; the sidecar is read once.
+    """Add scope / scope_source / tags / derived_tags to each row; the sidecar is read once.
 
     Rows with no analysis file (or synthesis outputs) have no meaningful scope
-    and get "" so they never show a misleading default badge.
+    and get "" so they never show a misleading default badge. They also get no
+    tags: without a resolved scope nothing proves the item isn't personal.
     """
     from . import file_tags
     tags = file_tags.load()
     for r in rows:
         if r.get("output_path") and r.get("mode") != "synthesis":
             r["scope"], r["scope_source"] = file_tags.scope_resolution(r["output_path"], tags=tags)
+            rec = tags.get(r.get("aid"))
+            manual = rec.get("tags") if isinstance(rec, dict) else None
+            # Hand-editable store: drop non-string / blank entries rather than fail the page.
+            r["tags"] = [t for t in manual if isinstance(t, str) and t.strip()] if isinstance(manual, list) else []
+            r["derived_tags"] = _derived_tags(r, _meeting_type_for(r["output_path"]))
         else:
             r["scope"], r["scope_source"] = "", ""
+            r["tags"], r["derived_tags"] = [], []
     return rows
+
+
+def _tag_vocabulary(rows: list[dict]) -> list[str]:
+    """Manual tags for the editor's datalist, only from annotated rows proven non-personal.
+
+    Built from the rows rather than the raw store so personal items and orphaned
+    sidecar records never leak into suggestions.
+    """
+    from . import file_tags
+    return file_tags.vocabulary({
+        r["aid"]: {"tags": r["tags"]}
+        for r in rows
+        if r.get("aid") and r.get("scope") and r["scope"] != "personal" and r.get("tags")
+    })
 
 
 def _scope_matches(scope: str, key: str) -> bool:
@@ -447,7 +515,7 @@ def _redact_row(r: dict) -> dict:
     out = {k: r.get(k) for k in _REDACTED_KEYS}
     out.update(source="", output="", output_path="", source_path="", participants="",
                shareable="", program="", program_admin=False, program_overridden=False,
-               redacted=True)
+               tags=[], derived_tags=[], redacted=True)
     return out
 
 
@@ -810,6 +878,30 @@ _HTML = """\
   .ta-badge-archived  { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); font-size: 10px; margin-left: 6px; vertical-align: 1px; }
   .ta-badge-range       { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); font-size: 10px; margin-left: 6px; vertical-align: 1px; }
   .ta-badge-check-dates { background: #fff3e0; color: var(--slds-g-color-warning-2, #dd7a01); font-size: 10px; margin-left: 6px; vertical-align: 1px; cursor: help; }
+  /* Manual tags are user text: no uppercase transform, so the chip shows what the filter matches. */
+  .ta-badge-tag {
+    background: #eef4ff; color: #2f4a8a; border: 1px solid #d3e0fb;
+    font: inherit; font-size: 10px; font-weight: 600; text-transform: none; letter-spacing: 0;
+    margin-left: 6px; vertical-align: 1px; cursor: pointer;
+  }
+  .ta-badge-tag:hover { background: #dfe9fd; }
+  .ta-badge-tag:focus-visible { outline: 2px solid var(--slds-g-color-brand-2, #0176d3); outline-offset: 1px; }
+  .ta-tag-remove::after { content: " ×"; font-weight: 700; }
+  #files-tags-dialog {
+    border: 1px solid var(--slds-g-color-border-1, #e5e5e5);
+    border-radius: var(--slds-g-radius-border-2, 0.25rem);
+    padding: 16px; width: min(420px, 92vw);
+    background: var(--slds-g-color-surface-1, #fff); color: var(--slds-g-color-on-surface-2, #181818);
+    box-shadow: var(--slds-g-shadow-2, 0 4px 16px rgba(0,0,0,.12));
+  }
+  #files-tags-dialog::backdrop { background: rgba(0,0,0,.25); }
+  #files-tags-dialog h3 { margin: 0 0 10px; font-size: 14px; }
+  .ta-tags-add { display: flex; gap: 6px; margin-bottom: 10px; }
+  .ta-tags-add input { flex: 1; padding: 4px 8px; font-size: 12px; border: 1px solid var(--slds-g-color-border-2, #c9c7c5); border-radius: 4px; }
+  .ta-tags-current { min-height: 22px; margin-bottom: 8px; }
+  .ta-tags-current .ta-badge-tag { margin: 0 6px 6px 0; }
+  .ta-tags-msg { font-size: 11px; color: var(--slds-g-color-error-2, #c23934); min-height: 14px; margin-bottom: 8px; }
+  .ta-tags-actions { display: flex; justify-content: flex-end; gap: 6px; }
 
   /* ── Job panel ── */
   #job-status {
@@ -1252,6 +1344,10 @@ _HTML = """\
   .slds-color-scheme_dark .ta-badge-archived  { background: #2a2a2a; color: #888; }
   .slds-color-scheme_dark .ta-badge-range       { background: #2a2a2a; color: #888; }
   .slds-color-scheme_dark .ta-badge-check-dates { background: #2e1e00; color: #f5a623; }
+  .slds-color-scheme_dark .ta-badge-tag         { background: #16233d; color: #9dbaf5; border-color: #2c3f66; }
+  .slds-color-scheme_dark .ta-badge-tag:hover   { background: #1e2f52; }
+  .slds-color-scheme_dark #files-tags-dialog    { background: #1e1e1e; color: #e5e5e5; border-color: #3a3a3a; }
+  .slds-color-scheme_dark .ta-tags-add input    { background: #2a2a2a; color: #e5e5e5; border-color: #444; }
   .slds-color-scheme_dark .ta-badge-scope-siemens      { background: #0e2a45; color: #60b0f4; }
   .slds-color-scheme_dark .ta-badge-scope-internal     { background: #2a2a2a; color: #888; }
   .slds-color-scheme_dark .ta-badge-scope-other-client { background: #2e1e00; color: #f5a623; }
@@ -1791,8 +1887,8 @@ _HOME_BODY = """\
         <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm" data-scope-key="{{ key }}" aria-pressed="{{ 'true' if scope == key else 'false' }}" onclick="filesNav('scope','{{ key }}')">{{ label }}</button>
         {% endfor %}
       </div>
-      <input id="files-search" type="search" aria-label="Filter analyzed files" placeholder="Filter…" oninput="filesFilter()"
-             style="padding:3px 8px;font-size:12px;border:1px solid var(--slds-g-color-border-1,#e5e5e5);border-radius:4px;width:160px">
+      <input id="files-search" type="search" aria-label="Filter analyzed files by text or tag (e.g. person:alice, type:design-review)" placeholder="Filter text or tag…" oninput="filesFilter()"
+             style="padding:3px 8px;font-size:12px;border:1px solid var(--slds-g-color-border-1,#e5e5e5);border-radius:4px;width:180px">
       <button class="ta-btn ta-btn-secondary ta-btn-sm" id="bulk-classify-btn" onclick="bulkClassify()" title="Auto-classify all unassigned files using the keyword classifier">
         Auto-classify unassigned
       </button>
@@ -1810,7 +1906,7 @@ _HOME_BODY = """\
     </thead>
     <tbody id="files-tbody">
     {% for r in rows %}
-    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.source }} {{ r.category }} {{ r.program }} {{ r.scope }}" data-participants="{{ r.participants }}" data-archived="{{ '1' if r.archived else '0' }}" data-scope="{{ r.scope }}" data-aid="{{ r.aid }}">
+    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.source }} {{ r.category }} {{ r.program }} {{ r.scope }} {{ r.tags|join(' ') }} {{ r.derived_tags|join(' ') }}" data-participants="{{ r.participants }}" data-archived="{{ '1' if r.archived else '0' }}" data-scope="{{ r.scope }}" data-aid="{{ r.aid }}">
       <td class="ta-muted" style="white-space:nowrap">{{ r.analyzed_at[:10] }}</td>
       <td class="td-source">
         {% if r.redacted %}
@@ -1822,6 +1918,7 @@ _HOME_BODY = """\
           {% if r.scope and r.scope != "siemens" %}<span class="ta-badge ta-badge-scope-{{ r.scope }}" title="Scope source: {{ r.scope_source }}">{{ r.scope }}</span>{% endif %}
           {% if r.period_label %}<span class="ta-badge ta-badge-range" title="Covered range ({{ r.period_source or 'unknown' }})">{{ r.period_label }}</span>{% endif %}
           {% if r.period_label and r.period_source == "model" %}<span class="ta-badge ta-badge-check-dates" title="Covered range was inferred by the model — verify">check dates</span>{% endif %}
+          {% for t in r.tags %}<button type="button" class="ta-badge ta-badge-tag" data-tag="{{ t }}" aria-label="Filter by tag {{ t }}" title="Filter by tag">{{ t }}</button>{% endfor %}
         {% else %}
           <span title="{{ r.source }} (analysis file not found)">{{ r.output or r.source }}</span>
         {% endif %}
@@ -1860,6 +1957,8 @@ _HOME_BODY = """\
         {% set can_open_src = r.source_path and r.scope != "personal" %}
         {% set can_dl_out = dl_ok and r.output_path %}
         {% set can_scope = r.scope and r.aid and not tags_error %}
+        {# POST /files/set-tags refuses personal items, so the Personal view gets no editor. #}
+        {% set can_tags = can_scope and r.output_path and r.scope != "personal" and r.mode != "synthesis" %}
         <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm ta-menu-btn" id="ta-mb-{{ loop.index }}"
                 aria-haspopup="menu" aria-expanded="false" aria-controls="ta-menu-{{ loop.index }}"
                 aria-label="Actions for {{ r.output or r.source }}" title="Actions">⋯</button>
@@ -1872,6 +1971,7 @@ _HOME_BODY = """\
           {% if can_dl_src %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/files/download?aid={{ r.aid }}&kind=transcript" download>Download transcript</a>{% endif %}
           {% if can_open_src %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/open-file?back=files&path={{ r.source_path|urlencode }}" title="Open source transcript locally — {{ r.source }}">Open transcript</a>{% endif %}
           {% if can_dl_out %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/files/download?aid={{ r.aid }}&kind=analysis" download>Download analysis</a>{% endif %}
+          {% if can_tags %}<button type="button" role="menuitem" tabindex="-1" class="ta-menu-item" aria-haspopup="dialog" data-aid="{{ r.aid }}" data-tags-json="{{ r.tags|tojson }}">Edit tags…</button>{% endif %}
           {% if can_scope %}
           <div role="group" aria-label="Change scope" class="ta-menu-group">
             <div class="ta-menu-heading" aria-hidden="true">Change scope</div>
@@ -1898,6 +1998,27 @@ _HOME_BODY = """\
     <input type="hidden" name="loc" value="{{ loc }}">
     <input type="hidden" name="scope" value="{{ scope }}">
   </form>
+  <datalist id="files-tag-vocab">{% for t in tag_vocab %}<option value="{{ t }}"></option>{% endfor %}</datalist>
+  <dialog id="files-tags-dialog" aria-labelledby="files-tags-title">
+    <form method="post" action="/files/set-tags" id="files-tags-form">
+      <h3 id="files-tags-title">Edit tags</h3>
+      <input type="hidden" name="aid" value="">
+      <input type="hidden" name="tags" value="">
+      <input type="hidden" name="loc" value="{{ loc }}">
+      <input type="hidden" name="scope" value="{{ scope }}">
+      <div class="ta-tags-add">
+        <label class="ta-sr-only" for="files-tags-input">New tag</label>
+        <input id="files-tags-input" type="text" list="files-tag-vocab" maxlength="40" autocomplete="off" placeholder="Add a tag…">
+        <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm" id="files-tags-add">Add</button>
+      </div>
+      <div class="ta-tags-current" id="files-tags-current" role="group" aria-label="Current tags"></div>
+      <div class="ta-tags-msg" id="files-tags-msg" role="status" aria-live="polite"></div>
+      <div class="ta-tags-actions">
+        <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm" id="files-tags-cancel">Cancel</button>
+        <button type="submit" class="ta-btn ta-btn-sm">Save</button>
+      </div>
+    </form>
+  </dialog>
   {% endif %}
   <div id="files-pagination" style="display:flex;align-items:center;gap:10px;margin-top:12px;padding-top:10px;border-top:1px solid var(--slds-g-color-border-1,#e5e5e5);font-size:12px;color:var(--slds-g-color-on-surface-4,#706e6b)">
     <button class="ta-btn ta-btn-secondary ta-btn-sm" id="files-prev" onclick="filesPage(-1)">← Prev</button>
@@ -2009,7 +2130,19 @@ _HOME_BODY = """\
       if (_openBtn === btn) closeMenu(true); else openMenu(btn, false);
       return;
     }
+    var chip = e.target.closest('#files-tbody .ta-badge-tag');
+    if (chip) {
+      var box = document.getElementById('files-search');
+      if (box) { box.value = chip.dataset.tag; applyFilters(); box.focus(); }
+      return;
+    }
     var item = e.target.closest('.ta-menu [role="menuitem"]');
+    if (item && item.dataset.tagsJson !== undefined) {
+      var opener = _openBtn;
+      closeMenu(false);
+      openTagsDialog(item, opener);
+      return;
+    }
     if (item && item.dataset.to) {
       var f = document.getElementById('files-scope-form');
       if (!f || item.disabled) return;
@@ -2047,6 +2180,87 @@ _HOME_BODY = """\
   // A fixed menu would drift from its button; closing is simpler than tracking.
   window.addEventListener('resize', function() { closeMenu(false); });
   window.addEventListener('scroll', function() { closeMenu(false); }, true);
+
+  // Tag editor: one shared <dialog>; the working list lives here and is
+  // serialised to the hidden `tags` field on submit. The server re-normalizes
+  // and is the authority; this mirror only gives early feedback.
+  var _tags = [], _tagsOpener = null;
+  var _RESERVED = ['person', 'type', 'program', 'scope'];
+  function tagsEl(id) { return document.getElementById(id); }
+  function normTag(raw) {
+    var t = raw.trim().toLowerCase().replace(/\s+/g, '-');
+    if (!t) return {err: ''};
+    if (t.length > 40) return {err: 'Tags are limited to 40 characters.'};
+    var ns = t.indexOf(':') >= 0 ? t.split(':')[0] : '';
+    if (_RESERVED.indexOf(ns) >= 0) return {err: '"' + ns + ':" is reserved for automatic tags.'};
+    return {tag: t};
+  }
+  function renderTags() {
+    var box = tagsEl('files-tags-current');
+    box.textContent = '';
+    _tags.forEach(function(t, i) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'ta-badge ta-badge-tag ta-tag-remove';
+      b.textContent = t;
+      b.setAttribute('aria-label', 'Remove tag ' + t);
+      b.addEventListener('click', function() {
+        _tags.splice(i, 1);
+        renderTags();
+        var rest = tagsEl('files-tags-current').querySelectorAll('button');
+        (rest[Math.min(i, rest.length - 1)] || tagsEl('files-tags-input')).focus();
+      });
+      box.appendChild(b);
+    });
+    if (!_tags.length) box.textContent = 'No tags yet.';
+  }
+  function addPending() {
+    var input = tagsEl('files-tags-input'), msg = tagsEl('files-tags-msg');
+    var parts = input.value.split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var n = normTag(parts[i]);
+      if (n.err) { msg.textContent = n.err; return false; }
+      if (n.tag && _tags.indexOf(n.tag) < 0) {
+        if (_tags.length >= 20) { msg.textContent = 'At most 20 tags per file.'; return false; }
+        _tags.push(n.tag);
+      }
+    }
+    input.value = '';
+    msg.textContent = '';
+    renderTags();
+    return true;
+  }
+  function openTagsDialog(item, opener) {
+    var dlg = tagsEl('files-tags-dialog');
+    if (!dlg) return;
+    try { _tags = JSON.parse(item.dataset.tagsJson) || []; } catch (err) { _tags = []; }
+    _tagsOpener = opener;
+    var f = tagsEl('files-tags-form');
+    f.elements.aid.value = item.dataset.aid;
+    tagsEl('files-tags-input').value = '';
+    tagsEl('files-tags-msg').textContent = '';
+    renderTags();
+    dlg.showModal();
+    tagsEl('files-tags-input').focus();
+  }
+  (function wireTagsDialog() {
+    var dlg = tagsEl('files-tags-dialog');
+    if (!dlg) return;
+    tagsEl('files-tags-add').addEventListener('click', function() { addPending(); tagsEl('files-tags-input').focus(); });
+    tagsEl('files-tags-input').addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') { e.preventDefault(); addPending(); }
+    });
+    tagsEl('files-tags-cancel').addEventListener('click', function() { dlg.close(); });
+    tagsEl('files-tags-form').addEventListener('submit', function(e) {
+      if (!addPending()) { e.preventDefault(); tagsEl('files-tags-input').focus(); return; }
+      this.elements.tags.value = _tags.join(',');
+    });
+    // Escape fires `cancel` then `close` natively; both paths land here.
+    dlg.addEventListener('close', function() {
+      if (_tagsOpener) _tagsOpener.focus();
+      _tagsOpener = null;
+    });
+  })();
 
   window.filesPage = function(delta) { _page += delta; render(); };
   window.filesSetPerPage = function() {
@@ -3390,6 +3604,7 @@ def create_app():
             scope=scope,
             scope_choices=_SCOPE_CHOICES,
             tags_error=tags_error,
+            tag_vocab=_tag_vocabulary(all_rows),
             rows=rows,
             stat_rows=all_rows,
             total_rows=len(all_rows),
@@ -3505,6 +3720,37 @@ def create_app():
         except Exception as e:
             return _files_back(f"Scope unchanged — {e}", "err", request.form)
         return _files_back(f"Scope set to {to}", "ok", request.form)
+
+    @app.post("/files/set-tags")
+    def files_set_tags():
+        import unicodedata
+        from . import file_tags, quarantine
+        from .filesystem import SUPERSEDED_DIR
+        aid = request.form.get("aid", "").strip()
+        try:
+            store = file_tags.load_strict()
+        except file_tags.TagStoreUnreadable as e:
+            return _files_back(f"Tags unchanged — file-tags sidecar unreadable ({e})", "err", request.form)
+        found = quarantine._manifest_entry(aid) if aid else None
+        output = found[1].get("output_filename") if found else ""
+        path = _index_files(CONFIG.analyzed_path, skip_top=(SUPERSEDED_DIR,)).get(
+            unicodedata.normalize("NFC", output)) if output else None
+        if path is None:
+            return _files_back("Analysis not found", "err", request.form)
+        if file_tags.scope_resolution(path, tags=store)[0] == "personal":
+            return _files_back(
+                "Personal item — tags are not editable; use the Scope menu (with confirmation) to move it out first",
+                "err", request.form,
+            )
+        try:
+            tags = file_tags.normalize_tags(request.form.get("tags", ""))
+        except ValueError as e:
+            return _files_back(f"Tags unchanged — {e}", "err", request.form)
+        try:
+            file_tags.set(aid, tags=tags)
+        except Exception as e:
+            return _files_back(f"Tags unchanged — {e}", "err", request.form)
+        return _files_back(f"Tags updated ({len(tags)})", "ok", request.form)
 
     @app.get("/files/scope-confirm")
     def files_scope_confirm():

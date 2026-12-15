@@ -114,18 +114,21 @@ Begin your response with a YAML frontmatter block bounded by `---` lines, then a
 Required fields:
 
 - `meeting_date`: ISO date YYYY-MM-DD. Use the date in the source filename if present; otherwise infer from transcript content.
-- `participants`: list of full names. If a mistranscribed name is unclear, resolve to the most likely full name using the Program Context Brief and People Rolodex.
+- `participants`: full names of people who spoke or were clearly present. Include someone only when the transcript identifies them (named, addressed by name, self-introduced) or a mistranscribed name clearly resolves to one person in the Program Context Brief or People Rolodex. Never include a guess, a hedge ("likely X"), alternatives ("X or Y"), a generic label (`Speaker 1`), or a first name with an unknown surname.
 - `workstream`: a workstream name from your Program Context Brief (e.g. the project area or team this meeting belongs to). Use `cross-stream`, `internal`, or `unclassified` if none fits.
 - `meeting_type`: one of `client-steerco`, `client-working-session`, `internal-sync`, `1-on-1`, `escalation`, `design-review`, `discovery`, `architecture`, `planning`, `retrospective`, `interview`, `other`.
 - `scope`: one of `siemens` (any work on the Siemens/SherpaX program, including Salesforce-internal syncs about it), `internal` (Salesforce work not tied to Siemens: practice team, training, career, manager 1:1s), `other-client` (work for a different customer), `personal` (clearly non-work: family, medical, personal finance). If unsure between the three work scopes, use `siemens`. If the meeting could be personal (family, medical, personal finance, or anything else clearly non-work), use `personal`: personal items are quarantined, not lost, so a false positive is cheap. A work meeting with a colleague is never `personal` merely because it is informal.
 
 Optional fields, include when applicable:
 
+- `participants_unresolved`: anyone you could not identify with confidence, as the label appears in the transcript (e.g. `Speaker 1`) or the name as heard (e.g. `Alex`). Omit when everyone is identified. In the body keep using the label; any tentative identification belongs in the Private read section only.
 - `tags`: free-form list. Suggested vocabulary (extend as needed): `escalation`, `devops`, `integration`, `data-cloud`, `agentforce`, `governance`, `staffing`, `deadline-risk`, `pricing`, `sit`, `uat`, `roadmap`, `political`, `commitment`, `unresolved`, `decision-deferred`.
 - `decisions_count`: integer count of decisions captured (0 is valid).
 - `risks_surfaced`: integer count of new or escalated risks.
 - `key_stakeholders_absent`: list of named people whose absence is materially relevant.
 - `period_start` / `period_end`: ISO dates YYYY-MM-DD, only for summaries/canvases that cover more than one day; infer from the content. When a range is given, `meeting_date` is the LAST day (equal to `period_end`).
+
+If a `Calendar context` block precedes the transcript, it lists people INVITED, not confirmed attendees. Use it to spell names and to identify a speaker only when the transcript supports it. Never add an invitee to `participants` just because they were invited.
 
 Example:
 
@@ -135,6 +138,7 @@ participants: [Alice Smith, Bob Jones, Carol Wu]
 workstream: Platform Delivery
 meeting_type: escalation
 scope: siemens
+participants_unresolved: [Speaker 2]
 tags: [escalation, governance, deadline-risk]
 decisions_count: 3
 risks_surfaced: 2

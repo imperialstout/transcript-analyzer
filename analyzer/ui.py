@@ -2937,12 +2937,12 @@ _SLACK_PASTE_BODY = """\
 
   <form method="post" action="/slack-paste" id="slack-paste-form">
     <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:6px">
-      <div class="ta-field">
+      <div class="ta-field" id="sp-start-field">
         <label for="sp-start">From</label>
         <input type="date" id="sp-start" name="start" value="{{ start }}" max="{{ max_date }}" required>
       </div>
       <div class="ta-field">
-        <label for="sp-end">To</label>
+        <label for="sp-end" id="sp-end-label">To</label>
         <input type="date" id="sp-end" name="end" value="{{ end }}" max="{{ max_date }}" required>
       </div>
       <div class="ta-field">
@@ -2950,6 +2950,7 @@ _SLACK_PASTE_BODY = """\
         <input type="text" id="sp-title" name="title" value="{{ title }}" style="min-width:240px">
       </div>
     </div>
+    <p style="font-size:12px;margin:0 0 6px"><label><input type="checkbox" id="sp-multi"> Covers multiple days</label></p>
     <p class="ta-muted" style="font-size:12px;margin:0 0 10px">{{ hint }}</p>
     <p style="font-size:12px;margin:0 0 12px">Will be saved as
       <code id="sp-filename">{{ filename }}</code> in <code>{{ inbox_path }}</code></p>
@@ -2967,15 +2968,23 @@ _SLACK_PASTE_BODY = """\
 <script>
 (function () {
   var s = document.getElementById('sp-start'), e = document.getElementById('sp-end'),
-      t = document.getElementById('sp-title'), out = document.getElementById('sp-filename');
+      t = document.getElementById('sp-title'), out = document.getElementById('sp-filename'),
+      multi = document.getElementById('sp-multi'), sf = document.getElementById('sp-start-field'),
+      el = document.getElementById('sp-end-label');
+  multi.checked = s.value !== e.value;
   function name() {
+    sf.hidden = !multi.checked;
+    el.textContent = multi.checked ? 'To' : 'Date';
+    if (!multi.checked) s.value = e.value;
     if (!s.value || !e.value) return;
     var title = (t.value.replace(/[/]/g, '_').replace(/[\\\\]/g, '_').trim().slice(0, 80).trim()) || 'Slack Canvas';
     out.textContent = s.value === e.value
       ? e.value + ' ' + title + '.md'
       : e.value + ' ' + title + ' (covers ' + s.value + ' to ' + e.value + ').md';
   }
-  [s, e, t].forEach(function (el) { el.addEventListener('input', name); });
+  [s, e, t, multi].forEach(function (x) { x.addEventListener('input', name); });
+  multi.addEventListener('change', name);
+  name();
 })();
 </script>
 """

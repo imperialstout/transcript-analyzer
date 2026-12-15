@@ -15,6 +15,7 @@ from . import frontmatter
 from . import identity
 from . import manifest
 from . import notes_intake
+from . import period
 from . import plaud_intake
 from . import prompts
 from . import redactor
@@ -602,7 +603,10 @@ def _main_locked(cfg, force: bool) -> int:
             )
             duration = time.monotonic() - t0
 
-            output_filename, meeting_date = filing.build_output_filename(src.name)
+            covered = period.covered_range(src.name)
+            output_filename, meeting_date = filing.build_output_filename(
+                src.name, meeting_date_override=covered[1] if covered else None
+            )
             analysis_text = _stamp_identity(
                 result.text, src.name, "analysis", personal=router_personal
             )

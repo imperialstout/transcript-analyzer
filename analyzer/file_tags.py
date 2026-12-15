@@ -268,6 +268,8 @@ def load_manifest_index() -> dict:
     index = {}
     if isinstance(data, dict):
         for key, entry in data.items():
+            if manifest.is_superseded_key(key):
+                continue
             out = entry.get("output_filename") if isinstance(entry, dict) else None
             if isinstance(out, str) and out:
                 index[unicodedata.normalize("NFC", out)] = key

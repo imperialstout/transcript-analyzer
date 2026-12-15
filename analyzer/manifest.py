@@ -146,6 +146,35 @@ def record_note(source_filename: str, *, output_filename: str) -> dict:
     return entry
 
 
+SUPERSEDED_MARK = "#superseded-"
+
+
+def is_superseded_key(key: str) -> bool:
+    return SUPERSEDED_MARK in key
+
+
+def supersede(key: str, stamp: str) -> str:
+    """Re-key ``key`` to ``<key>#superseded-<stamp>`` so the source name is free again.
+
+    The entry is kept verbatim (plus ``superseded_at``). A taken target gets a
+    ``-2``/``-3`` suffix rather than overwriting. Returns the new key.
+    """
+    m = load()
+    if key not in m:
+        raise KeyError(key)
+    new_key = f"{key}{SUPERSEDED_MARK}{stamp}"
+    n = 2
+    while new_key in m:
+        new_key = f"{key}{SUPERSEDED_MARK}{stamp}-{n}"
+        n += 1
+    entry = m.pop(key)
+    if isinstance(entry, dict):
+        entry = {**entry, "superseded_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    m[new_key] = entry
+    _write(m)
+    return new_key
+
+
 def _write(manifest: dict) -> None:
     CONFIG.manifest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG.manifest_path.with_suffix(CONFIG.manifest_path.suffix + ".tmp")

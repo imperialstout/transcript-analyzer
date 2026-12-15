@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import brief_state, file_tags, filesystem
 from .config import CONFIG
-from .filesystem import PERSONAL_DIR
+from .filesystem import PERSONAL_DIR, SUPERSEDED_DIR
 from .filing import shareable_filename
 
 _OPEN_STATUSES = frozenset({"pending", "deferred"})
@@ -78,10 +78,12 @@ def _in_personal(path: Path, root: Path) -> bool:
         return False
 
 
-def _find(root: Path, name: str) -> list[Path]:
+def _find(root: Path, name: str, skip: tuple[str, ...] = ()) -> list[Path]:
+    """Files named ``name`` under ``root``; ``_Superseded`` is never searched (not live)."""
     want = _nfc(name)
     hits = []
-    for d, _, files in os.walk(root):
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x != SUPERSEDED_DIR and x not in skip]
         for f in files:
             if _nfc(f) == want:
                 hits.append(Path(d) / f)
@@ -92,7 +94,7 @@ def _manifest_entry(aid: str) -> tuple[str, dict] | None:
     from . import manifest
 
     for key, entry in manifest.load().items():
-        if key.startswith("plaud:") or not isinstance(entry, dict):
+        if key.startswith("plaud:") or not isinstance(entry, dict) or manifest.is_superseded_key(key):
             continue
         if file_tags.analysis_id(key) == aid:
             return key, entry

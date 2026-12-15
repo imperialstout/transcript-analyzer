@@ -133,7 +133,7 @@ def build_report(apply: bool) -> dict:
 
     manifest = manifest_mod.load()
     for key, entry in sorted(manifest.items()):
-        if key.startswith("plaud:"):
+        if key.startswith("plaud:") or manifest_mod.is_superseded_key(key):
             continue
         mode = entry.get("mode")
         if mode not in ("transcript", "notes", "document") or not entry.get("output_filename"):

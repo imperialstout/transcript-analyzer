@@ -16,6 +16,10 @@ from .filing import LEADING_PREFIX
 # a test pins this equal to file_tags._PERSONAL_DIR.
 PERSONAL_DIR = "_Personal"
 
+# Holding folder (under Analyzed/ and each _Processed root) for artifacts replaced
+# by a re-pasted Slack summary of the same range. Nothing reads it back in.
+SUPERSEDED_DIR = "_Superseded"
+
 
 def resolve_scope(text: str, manifest_key: str) -> tuple[str, str]:
     """Return (scope, source) for a freshly produced analysis.

@@ -264,24 +264,21 @@ class TestSlackPaste:
         html = r.get_data(as_text=True)
         assert "<title>Slack Paste" in html
         assert "Paste Slack canvas" in html
-        assert '<form method="post" action="/slack-paste">' in html
-        assert 'name="filename"' in html and 'name="content"' in html
+        assert '<form method="post" action="/slack-paste"' in html
+        assert all(f'name="{n}"' in html for n in ("start", "end", "title", "content"))
         assert str(workcall.inbox) in html          # target inbox is the tmp one
 
-    def test_default_filename_is_todays_date(self, client, workcall):
-        from datetime import date
-        html = client.get("/slack-paste").get_data(as_text=True)
-        assert f'value="{date.today().isoformat()} Slack Canvas"' in html
-
     def test_post_saves_markdown_into_tmp_inbox(self, client, workcall):
-        r = client.post("/slack-paste", data={"filename": "Canvas/One", "content": "# hello\n"})
+        r = client.post("/slack-paste", data={
+            "start": "2026-12-05", "end": "2026-12-05", "title": "Canvas/One", "content": "# hello\n"})
         assert r.status_code == 302
-        saved = workcall.inbox / "Canvas-One.md"
+        saved = workcall.inbox / "2026-12-05 Canvas_One.md"
         assert saved.read_text(encoding="utf-8") == "# hello\n"
         assert "Saved" in r.headers["Location"]
 
     def test_post_empty_content_saves_nothing(self, client, workcall):
-        r = client.post("/slack-paste", data={"filename": "Empty", "content": "   "})
-        assert r.status_code == 302
-        assert "ft=err" in r.headers["Location"]
+        r = client.post("/slack-paste", data={
+            "start": "2026-12-05", "end": "2026-12-05", "title": "Empty", "content": "   "})
+        assert r.status_code == 200
+        assert "ta-flash-err" in r.get_data(as_text=True)
         assert list(workcall.inbox.glob("*.md")) == []

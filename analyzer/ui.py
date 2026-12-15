@@ -199,19 +199,24 @@ _MODE_LABELS = {
 }
 
 
-def _index_files(*roots: Path, skip_dirs: tuple[str, ...] = ()) -> dict[str, Path]:
+def _index_files(
+    *roots: Path, skip_dirs: tuple[str, ...] = (), skip_top: tuple[str, ...] = ()
+) -> dict[str, Path]:
     """Map NFC-normalized filename -> path across each root and its subfolders.
 
     One walk replaces a per-row search; NFC-normalizing both sides absorbs the
     macOS NFD / Drive NFC filename mismatch. First root wins on collisions.
-    Subfolders named in ``skip_dirs`` are not descended into.
+    Subfolders named in ``skip_dirs`` are not descended into at any depth;
+    ``skip_top`` skips only direct children of a root (supersede moves land in
+    ``<root>/_Superseded``, while a legacy ``_Archive/_Superseded`` stays visible).
     """
     import os as _os
     import unicodedata
     idx: dict[str, Path] = {}
     for root in roots:
         for _dir, _dirs, _files in _os.walk(root):
-            _dirs[:] = [d for d in _dirs if d not in skip_dirs]
+            top = Path(_dir) == Path(root)
+            _dirs[:] = [d for d in _dirs if d not in skip_dirs and not (top and d in skip_top)]
             for f in _files:
                 idx.setdefault(unicodedata.normalize("NFC", f), Path(_dir) / f)
     return idx
@@ -259,20 +264,21 @@ def _analyzed_files() -> list[dict]:
     import unicodedata
     from .config import CONFIG
     from .file_tags import analysis_id
-    from .filesystem import PERSONAL_DIR
+    from .filesystem import PERSONAL_DIR, SUPERSEDED_DIR
+    from .manifest import is_superseded_key
     from .manifest import load as load_manifest
     from .program_pulse import classify_program
     manifest = load_manifest()
     overrides = _load_program_overrides()
     rows = []
-    analyzed_idx = _index_files(CONFIG.analyzed_path)
+    analyzed_idx = _index_files(CONFIG.analyzed_path, skip_top=(SUPERSEDED_DIR,))
     # Quarantined raw sources never get a transcript link, in any view.
     source_idx = _index_files(
         CONFIG.processed_path, CONFIG.notes_processed_path, CONFIG.docs_processed_path,
-        skip_dirs=(PERSONAL_DIR,),
+        skip_dirs=(PERSONAL_DIR,), skip_top=(SUPERSEDED_DIR,),
     )
     for src, entry in sorted(manifest.items(), key=lambda x: x[1].get("analyzed_at", ""), reverse=True):
-        if src.startswith("plaud:"):
+        if src.startswith("plaud:") or is_superseded_key(src):
             continue
         output = entry.get("output_filename", "")
         # Compute program: override wins, else classify from the Analyzed/ file
@@ -450,7 +456,8 @@ def _download_target(aid: str, kind: str) -> Path:
     import unicodedata
     from . import file_tags
     from .config import CONFIG
-    from .filesystem import PERSONAL_DIR
+    from .filesystem import PERSONAL_DIR, SUPERSEDED_DIR
+    from .manifest import is_superseded_key
     from .manifest import load as load_manifest
 
     if kind not in _DOWNLOAD_KINDS or not aid:
@@ -458,7 +465,8 @@ def _download_target(aid: str, kind: str) -> Path:
     tags = file_tags.load_strict()
     hit = next(
         ((k, e) for k, e in load_manifest().items()
-         if not k.startswith("plaud:") and isinstance(e, dict) and file_tags.analysis_id(k) == aid),
+         if not k.startswith("plaud:") and not is_superseded_key(k)
+         and isinstance(e, dict) and file_tags.analysis_id(k) == aid),
         None,
     )
     if hit is None:
@@ -472,7 +480,8 @@ def _download_target(aid: str, kind: str) -> Path:
 
     # The analysis decides the item's scope; with no analysis on disk there's
     # nothing to prove it isn't personal, so the transcript is refused too.
-    analysis = _index_files(CONFIG.analyzed_path, skip_dirs=(PERSONAL_DIR,)).get(
+    analysis = _index_files(
+        CONFIG.analyzed_path, skip_dirs=(PERSONAL_DIR,), skip_top=(SUPERSEDED_DIR,)).get(
         unicodedata.normalize("NFC", output))
     if analysis is None or not _contained(analysis, CONFIG.analyzed_path):
         raise DownloadRefused()
@@ -483,7 +492,7 @@ def _download_target(aid: str, kind: str) -> Path:
 
     want = unicodedata.normalize("NFC", key)
     for root in (CONFIG.processed_path, CONFIG.notes_processed_path, CONFIG.docs_processed_path):
-        src = _index_files(root, skip_dirs=(PERSONAL_DIR,)).get(want)
+        src = _index_files(root, skip_dirs=(PERSONAL_DIR,), skip_top=(SUPERSEDED_DIR,)).get(want)
         if src is not None and _contained(src, root):
             return src
     raise DownloadRefused()
@@ -565,6 +574,7 @@ _PAGE_TITLES = {
     "scope-confirm": "Confirm scope change — Transcript Analyzer",
     "prep": "Meeting Prep — Transcript Analyzer",
     "slack-paste": "Slack Paste — Transcript Analyzer",
+    "slack-confirm": "Confirm Slack replace — Transcript Analyzer",
     "run": "Run — Transcript Analyzer",
     "settings": "Settings — Transcript Analyzer",
 }
@@ -2881,7 +2891,7 @@ _PREP_BODY = """\
 """
 
 _SLACK_PASTE_BODY = """\
-{% if flash %}<div class="ta-flash ta-flash-{{ flash_type }}">{{ flash }}</div>{% endif %}
+{% if flash %}<div class="ta-flash ta-flash-{{ flash_type }}" role="{{ 'alert' if flash_type == 'err' else 'status' }}">{{ flash }}</div>{% endif %}
 
 <div class="ta-card">
   <h2>Paste Slack canvas</h2>
@@ -2891,24 +2901,95 @@ _SLACK_PASTE_BODY = """\
     <em>Run Analysis</em> picks it up.
   </p>
 
-  <form method="post" action="/slack-paste">
-    <div class="ta-field" style="margin-bottom:12px">
-      <label>Filename (no extension)</label>
-      <input type="text" name="filename" value="{{ default_filename }}"
-             placeholder="e.g. 2026-10-12 Slack Canvas"
-             style="max-width:420px">
-      <div class="desc">Saved as <code>{{ inbox_path }}/&lt;filename&gt;.md</code></div>
+  <form method="post" action="/slack-paste" id="slack-paste-form">
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:6px">
+      <div class="ta-field">
+        <label for="sp-start">From</label>
+        <input type="date" id="sp-start" name="start" value="{{ start }}" max="{{ max_date }}" required>
+      </div>
+      <div class="ta-field">
+        <label for="sp-end">To</label>
+        <input type="date" id="sp-end" name="end" value="{{ end }}" max="{{ max_date }}" required>
+      </div>
+      <div class="ta-field">
+        <label for="sp-title">Title</label>
+        <input type="text" id="sp-title" name="title" value="{{ title }}" style="min-width:240px">
+      </div>
     </div>
+    <p class="ta-muted" style="font-size:12px;margin:0 0 10px">{{ hint }}</p>
+    <p style="font-size:12px;margin:0 0 12px">Will be saved as
+      <code id="sp-filename">{{ filename }}</code> in <code>{{ inbox_path }}</code></p>
 
     <div class="ta-field">
-      <label>Canvas content</label>
-      <textarea class="ta-paste-area" name="content" placeholder="Paste your Slack canvas markdown here…"></textarea>
+      <label for="sp-content">Canvas content</label>
+      <textarea class="ta-paste-area" id="sp-content" name="content" placeholder="Paste your Slack canvas markdown here…">{{ content }}</textarea>
     </div>
 
     <div style="margin-top:14px">
       <button type="submit" name="action" value="save">Save to inbox</button>
     </div>
   </form>
+</div>
+<script>
+(function () {
+  var s = document.getElementById('sp-start'), e = document.getElementById('sp-end'),
+      t = document.getElementById('sp-title'), out = document.getElementById('sp-filename');
+  function name() {
+    if (!s.value || !e.value) return;
+    var title = (t.value.replace(/[/]/g, '_').replace(/[\\\\]/g, '_').trim().slice(0, 80).trim()) || 'Slack Canvas';
+    out.textContent = s.value === e.value
+      ? e.value + ' ' + title + '.md'
+      : e.value + ' ' + title + ' (covers ' + s.value + ' to ' + e.value + ').md';
+  }
+  [s, e, t].forEach(function (el) { el.addEventListener('input', name); });
+})();
+</script>
+"""
+
+_SLACK_CONFIRM_BODY = """\
+{% if flash %}<div class="ta-flash ta-flash-{{ flash_type }}" role="alert">{{ flash }}</div>{% endif %}
+<div class="ta-card">
+  <h2>Replace analyzed Slack summary — confirm</h2>
+  {% for m in plan.matches %}
+  <p style="font-size:13px">{{ range_label }} was analyzed on <strong>{{ analyzed_on(m) }}</strong>. Replace it?
+     Nothing has changed yet; nothing changes until you press Confirm.</p>
+  <h3 style="font-size:13px;margin:12px 0 4px">What will move</h3>
+  <ul style="font-size:13px;line-height:1.6">
+    {% for src, dst in m.analysis_moves %}
+    <li>Analysis <code>{{ rel(src) }}</code> &rarr; <code>{{ rel(dst) }}</code></li>
+    {% endfor %}
+    {% if m.source_move %}
+    <li>Source <code>{{ rel(m.source_move[0]) }}</code> &rarr; <code>{{ rel(m.source_move[1]) }}</code></li>
+    {% else %}
+    <li class="ta-muted">No processed source file found for <code>{{ m.key }}</code>.</li>
+    {% endif %}
+    <li>Manifest entry <code>{{ m.key }}</code> renamed to <code>{{ m.key }}#superseded-&lt;timestamp&gt;</code></li>
+  </ul>
+  {% endfor %}
+
+  {% if plan.mentions %}
+  <h3 style="font-size:13px;margin:12px 0 4px">Review manually — not edited</h3>
+  <p style="font-size:12px" class="ta-muted">These pulses already used the old analysis — re-run the weekly if the content changed materially.</p>
+  <ul style="font-size:12px">{% for m in plan.mentions %}<li><code>{{ rel(m) }}</code></li>{% endfor %}</ul>
+  {% endif %}
+
+  {% if plan.warnings %}
+  <h3 style="font-size:13px;margin:12px 0 4px">Partial overlaps (kept as they are)</h3>
+  <ul style="font-size:12px">{% for key, rng in plan.warnings %}<li>{{ rng }}: <code>{{ key }}</code></li>{% endfor %}</ul>
+  {% endif %}
+
+  <p style="font-size:13px;margin-top:12px">The new file will be saved as <code>{{ plan.new_filename }}</code>.</p>
+  <div style="display:flex;gap:8px;margin-top:14px">
+    <form method="post" action="/slack-paste/supersede">
+      <input type="hidden" name="start" value="{{ start }}">
+      <input type="hidden" name="end" value="{{ end }}">
+      <input type="hidden" name="title" value="{{ title }}">
+      <input type="hidden" name="content" value="{{ content }}">
+      <button type="submit" class="ta-btn ta-btn-destructive">Confirm</button>
+    </form>
+    <a class="ta-btn ta-btn-secondary" href="/slack-paste">Cancel</a>
+  </div>
+  <p class="ta-muted" style="font-size:12px;margin-top:8px">Cancel discards the pasted content; paste it again to retry.</p>
 </div>
 """
 
@@ -3301,7 +3382,8 @@ def create_app():
         index = file_tags.load_manifest_index()
         key = index.get(unicodedata.normalize("NFC", output))
         aid = file_tags.analysis_id(key) if key else ""
-        path = _index_files(CONFIG.analyzed_path).get(unicodedata.normalize("NFC", output))
+        path = _index_files(CONFIG.analyzed_path, skip_top=("_Superseded",)).get(
+            unicodedata.normalize("NFC", output))
         current = file_tags.scope_resolution(path, tags=tags, manifest_index=index)[0] if path else ""
 
         # The manual sidecar tag is the single write path for internal/other-client:
@@ -3446,13 +3528,14 @@ def create_app():
         import json as _json
         import os as _os
         from .program_pulse import classify_program as _classify
+        from .manifest import is_superseded_key as _is_superseded
         from .manifest import load as _load_manifest
 
         manifest = _load_manifest()
         overrides = _load_program_overrides()
         count = 0
         for src, entry in manifest.items():
-            if src.startswith("plaud:"):
+            if src.startswith("plaud:") or _is_superseded(src):
                 continue
             output = entry.get("output_filename", "")
             if not output or output in overrides:
@@ -3626,57 +3709,140 @@ def create_app():
         subprocess.run(["open", str(_LOG_PATH)], check=False)
         return redirect(url_for("settings", flash="Opened run log", ft="ok"))
 
-    @app.route("/slack-paste", methods=["GET", "POST"])
-    def slack_paste():
-        global _job
+    def _slack_context() -> dict:
         from datetime import date as _date
+        from datetime import datetime as _dt
+        from datetime import timedelta
+        from . import period
+        dirs = [CONFIG.call_transcripts_path, CONFIG.analyzed_path]
+        archive = CONFIG.analyzed_path / "_Archive"
+        if archive.is_dir():
+            dirs += sorted(d for d in archive.iterdir() if d.is_dir())
+        if CONFIG.notes_processed_path.is_dir():
+            dirs += sorted(d for d in CONFIG.notes_processed_path.iterdir() if d.is_dir())
+        latest = period.latest_covered_end(dirs)
+        start, end = period.default_range(latest, _dt.now())
+        hint = (f"Last covered through {latest:%b} {latest.day} ({latest:%a})"
+                if latest else "No Slack summaries found yet")
+        return {
+            "start": start.isoformat(), "end": end.isoformat(), "title": "Slack Canvas",
+            "content": "", "hint": hint,
+            "max_date": (_date.today() + timedelta(days=1)).isoformat(),
+            "inbox_path": str(CONFIG.call_transcripts_path),
+        }
 
-        if request.method == "GET":
-            default_filename = _date.today().isoformat() + " Slack Canvas"
-            return _render(
-                _SLACK_PASTE_BODY,
-                page="slack-paste",
-                default_filename=default_filename,
-                inbox_path=str(CONFIG.call_transcripts_path),
-                flash=request.args.get("flash", ""),
-                flash_type=request.args.get("ft", "ok"),
-            )
-
-        # POST — save the pasted content
-        raw_filename = request.form.get("filename", "").strip()
-        content = request.form.get("content", "")
-
-        if not raw_filename:
-            raw_filename = _date.today().isoformat() + " Slack Canvas"
-
-        # Sanitize: strip path separators, null bytes, cap length, ensure .md extension.
-        safe_name = raw_filename.replace("/", "-").replace("\\", "-").replace("\x00", "")
-        safe_name = safe_name[:120]  # prevent absurdly long filenames
-        if not safe_name.endswith(".md"):
-            safe_name += ".md"
-
-        dest = CONFIG.call_transcripts_path / safe_name
-        if not content.strip():
-            return redirect(url_for(
-                "slack_paste",
-                flash="Content was empty — nothing saved.",
-                ft="err",
-            ))
-
+    def _slack_form_page(values: dict, flash: str = "", flash_type: str = "ok"):
+        from datetime import date as _date
+        from . import period
+        ctx = {**_slack_context(), **values}
         try:
-            dest.write_text(content, encoding="utf-8")
-        except Exception as exc:
-            return redirect(url_for(
-                "slack_paste",
-                flash=f"Write failed: {exc}",
-                ft="err",
-            ))
+            ctx["filename"] = period.canvas_filename(
+                _date.fromisoformat(ctx["start"]), _date.fromisoformat(ctx["end"]), ctx["title"] or "Slack Canvas")
+        except ValueError:
+            ctx["filename"] = "(choose a valid From and To date)"
+        return _render(_SLACK_PASTE_BODY, page="slack-paste", flash=flash, flash_type=flash_type, **ctx)
 
+    def _slack_parse(form):
+        """-> (values, start, end, name, error). Error is '' when the input is usable."""
+        from datetime import date as _date
+        from . import period
+        values = {
+            "start": form.get("start", "").strip(), "end": form.get("end", "").strip(),
+            "title": form.get("title", ""), "content": form.get("content", ""),
+        }
+        try:
+            start, end = _date.fromisoformat(values["start"]), _date.fromisoformat(values["end"])
+        except ValueError:
+            return values, None, None, None, "Enter valid From and To dates (YYYY-MM-DD)."
+        if start > end:
+            return values, start, end, None, "From must be on or before To."
+        err = period.validate(start, end, _date.today())
+        if err:
+            return values, start, end, None, err
+        if not values["content"].strip():
+            return values, start, end, None, "Content was empty — nothing saved."
+        title = values["title"].strip() or "Slack Canvas"
+        return values, start, end, period.canvas_filename(start, end, title), ""
+
+    def _slack_save(name: str, content: str) -> str:
+        """Atomic write into the inbox; returns '' or an error message."""
+        from . import filesystem
+        try:
+            filesystem.write_text(CONFIG.call_transcripts_path / name, content)
+        except Exception as exc:
+            return f"Write failed: {exc}"
+        return ""
+
+    @app.get("/slack-paste")
+    def slack_paste_form():
+        return _slack_form_page(
+            {}, flash=request.args.get("flash", ""), flash_type=request.args.get("ft", "ok"))
+
+    @app.post("/slack-paste")
+    def slack_paste():
+        from . import period, supersede
+        values, start, end, name, error = _slack_parse(request.form)
+        if error:
+            return _slack_form_page(values, error, "err")
+        plan = supersede.plan(start, end, name)
+        if plan.blockers:
+            return _slack_form_page(values, "; ".join(plan.blockers), "err")
+        if plan.matches:
+            return _slack_confirm_page(plan, values)
+        error = _slack_save(name, values["content"])
+        if error:
+            return _slack_form_page(values, error, "err")
+        msg = f"Saved to inbox: {name}"
+        if plan.warnings:
+            msg += "; overlaps " + ", ".join(rng for _key, rng in plan.warnings)
+        return redirect(url_for("slack_paste_form", flash=msg, ft="ok"))
+
+    def _slack_confirm_page(plan, values: dict, flash: str = "", flash_type: str = "err"):
+        from . import period
+
+        def rel(path):
+            for base in (CONFIG.analyzed_path.parent, CONFIG.call_transcripts_path.parent):
+                try:
+                    return str(Path(path).relative_to(base))
+                except ValueError:
+                    continue
+            return str(path)
+
+        return _render(
+            _SLACK_CONFIRM_BODY,
+            page="slack-confirm",
+            plan=plan,
+            rel=rel,
+            range_label=period.format_range(plan.start, plan.end),
+            analyzed_on=lambda m: (m.analyzed_at or "an unknown date")[:10],
+            flash=flash,
+            flash_type=flash_type,
+            **values,
+        )
+
+    @app.post("/slack-paste/supersede")
+    def slack_paste_supersede():
+        from . import period, supersede
+        values, start, end, name, error = _slack_parse(request.form)
+        if error:
+            return _slack_form_page(values, error, "err")
+        # Re-plan from disk: the confirm page may be stale.
+        plan = supersede.plan(start, end, name)
+        if plan.blockers:
+            return _slack_form_page(values, "Nothing changed — " + "; ".join(plan.blockers), "err")
+        result = supersede.apply(plan) if plan.matches else supersede.Result()
+        if result.failed:
+            msg = "Not replaced, new file not saved — " + "; ".join(result.failed)
+            if result.done:
+                msg += " | done: " + ", ".join(result.done)
+            return _slack_form_page(values, msg, "err")
+        error = _slack_save(name, values["content"])
+        if error:
+            return _slack_form_page(values, error, "err")
+        label = period.format_range(start, end)
+        detail = ", ".join(result.done) if result.done else "nothing to replace"
         return redirect(url_for(
-            "slack_paste",
-            flash=f"Saved to inbox: {safe_name}",
-            ft="ok",
-        ))
+            "slack_paste_form", flash=f"Replaced {label}: {detail}. Saved to inbox: {name}", ft="ok"))
 
     @app.post("/files/backfill-program")
     def files_backfill_program():

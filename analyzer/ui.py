@@ -1055,6 +1055,8 @@ _HTML = """\
   .ta-menu-check { font-size: 10px; color: var(--slds-g-color-on-surface-4, #706e6b); }
   .ta-menu-group { border-top: 1px solid var(--slds-g-color-border-1, #e5e5e5); margin-top: 4px; padding-top: 4px; }
   .ta-menu-group:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+  .ta-menu-info { padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid var(--slds-g-color-border-1, #e5e5e5); }
+  .ta-menu-info-row { display: flex; justify-content: space-between; gap: 16px; padding: 2px 12px; font-size: 12px; color: var(--slds-g-color-on-surface-4, #706e6b); white-space: nowrap; }
   .ta-menu-heading {
     padding: 4px 12px 2px; font-size: 10px; font-weight: 700; text-transform: uppercase;
     letter-spacing: .06em; color: var(--slds-g-color-on-surface-4, #706e6b);
@@ -1761,7 +1763,7 @@ _HOME_BODY = """\
   <table id="files-table">
     <thead>
       <tr>
-        <th>Date</th><th>Analysis</th><th>Category</th><th>Project</th><th>Scope</th><th>Model</th><th>Cost</th><th>Shareable</th><th></th>
+        <th>Date</th><th>Analysis</th><th>Category</th><th>Project</th><th></th>
       </tr>
     </thead>
     <tbody id="files-tbody">
@@ -1771,9 +1773,11 @@ _HOME_BODY = """\
       <td class="td-source">
         {% if r.redacted %}
           <span class="ta-muted" title="Personal item — choose the Personal scope filter to see details">(personal item)</span>
+          {% if r.scope and r.scope != "siemens" %}<span class="ta-badge ta-badge-scope-{{ r.scope }}" title="Scope source: {{ r.scope_source }}">{{ r.scope }}</span>{% endif %}
         {% elif r.output_path %}
           <a class="ta-quick-link" href="/open-file?back=files&path={{ r.output_path|urlencode }}" title="Open analysis — {{ r.output_path }}">{{ r.output or r.source }}</a>
           {% if r.archived %}<span class="ta-badge ta-badge-archived" title="In Analyzed/_Archive — consumed by a Daily/Weekly synthesis">archived</span>{% endif %}
+          {% if r.scope and r.scope != "siemens" %}<span class="ta-badge ta-badge-scope-{{ r.scope }}" title="Scope source: {{ r.scope_source }}">{{ r.scope }}</span>{% endif %}
         {% else %}
           <span title="{{ r.source }} (analysis file not found)">{{ r.output or r.source }}</span>
         {% endif %}
@@ -1804,12 +1808,6 @@ _HOME_BODY = """\
         <span class="ta-muted">—</span>
         {% endif %}
       </td>
-      <td style="white-space:nowrap">
-        {% if r.scope %}<span class="ta-badge ta-badge-scope-{{ r.scope }}" title="Scope source: {{ r.scope_source }}">{{ r.scope }}</span>{% else %}<span class="ta-muted">—</span>{% endif %}
-      </td>
-      <td class="ta-muted">{{ r.model or "—" }}</td>
-      <td class="ta-muted">${{ "%.3f"|format(r.cost) }}</td>
-      <td>{% if r.shareable %}<span style="color:var(--slds-g-color-success-2,#2e844a)">✓</span>{% else %}<span class="ta-muted">—</span>{% endif %}</td>
       <td class="ta-row-actions">
         {% if not r.redacted %}
         {# Personal rows (Personal filter) expose only the scope group: downloads are refused server-side anyway. #}
@@ -1818,11 +1816,15 @@ _HOME_BODY = """\
         {% set can_open_src = r.source_path and r.scope != "personal" %}
         {% set can_dl_out = dl_ok and r.output_path %}
         {% set can_scope = r.scope and r.aid and not tags_error %}
-        {% if can_dl_src or can_open_src or can_dl_out or can_scope %}
         <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm ta-menu-btn" id="ta-mb-{{ loop.index }}"
                 aria-haspopup="menu" aria-expanded="false" aria-controls="ta-menu-{{ loop.index }}"
                 aria-label="Actions for {{ r.output or r.source }}" title="Actions">⋯</button>
         <div class="ta-menu" id="ta-menu-{{ loop.index }}" role="menu" aria-labelledby="ta-mb-{{ loop.index }}" hidden>
+          <div role="group" aria-label="Details" class="ta-menu-group ta-menu-info">
+            <div class="ta-menu-info-row"><span>Model</span><span>{{ r.model or "—" }}</span></div>
+            <div class="ta-menu-info-row"><span>Cost</span><span>${{ "%.3f"|format(r.cost) }}</span></div>
+            <div class="ta-menu-info-row"><span>Shareable</span><span>{% if r.shareable %}<span style="color:var(--slds-g-color-success-2,#2e844a)">✓ yes</span>{% else %}no{% endif %}</span></div>
+          </div>
           {% if can_dl_src %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/files/download?aid={{ r.aid }}&kind=transcript" download>Download transcript</a>{% endif %}
           {% if can_open_src %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/open-file?back=files&path={{ r.source_path|urlencode }}" title="Open source transcript locally — {{ r.source }}">Open transcript</a>{% endif %}
           {% if can_dl_out %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/files/download?aid={{ r.aid }}&kind=analysis" download>Download analysis</a>{% endif %}
@@ -1839,7 +1841,6 @@ _HOME_BODY = """\
           </div>
           {% endif %}
         </div>
-        {% endif %}
         {% endif %}
       </td>
     </tr>

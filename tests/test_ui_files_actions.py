@@ -189,10 +189,17 @@ class TestMenu:
         assert "data-to=" not in row
         assert "/files/set-scope" not in html
 
-    def test_scope_select_removed_but_badge_kept(self, client, tree):
+    def test_scope_select_removed_and_siemens_badge_hidden(self, client, tree):
         row = _row_html(client.get("/files").get_data(as_text=True), ROOT)
         assert '<select name="to"' not in row
-        assert re.search(r'ta-badge-scope-siemens" title="Scope source: default"', row)
+        assert "ta-badge-scope-" not in row
+
+    def test_menu_has_model_cost_shareable_info(self, client, tree):
+        row = _row_html(client.get("/files").get_data(as_text=True), ROOT)
+        menu = re.search(r'<div class="ta-menu".*?</div>\s*<div role="group" aria-label="Change scope"', row, re.S) or re.search(r'<div class="ta-menu".*', row, re.S)
+        assert menu
+        for label in ("Model", "Cost", "Shareable"):
+            assert f"<span>{label}</span>" in menu.group(0)
 
     def test_shared_scope_form_carries_filters(self, client, tree):
         html = client.get("/files?loc=archived&scope=siemens").get_data(as_text=True)

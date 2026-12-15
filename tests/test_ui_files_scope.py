@@ -127,7 +127,6 @@ class TestScopeColumn:
     @pytest.mark.parametrize(
         "name,scope,source",
         [
-            (SIEM, "siemens", "default"),
             (INTERNAL, "internal", "model"),
             (OTHER, "other-client", "manual"),
             (PERSONAL, "personal", "path"),
@@ -144,13 +143,21 @@ class TestScopeColumn:
         assert source in m.group(2)
         assert f'data-scope="{scope}"' in _row_tag(html, name)
 
+    def test_siemens_row_has_no_badge(self, client, scoped):
+        html = client.get("/files").get_data(as_text=True)
+        row = _row_html(html, SIEM)
+        assert "ta-badge-scope-" not in row
+        assert 'data-scope="siemens"' in _row_tag(html, SIEM)
+
     def test_missing_analysis_row_has_no_badge(self, client, scoped):
         html = client.get("/files").get_data(as_text=True)
         assert "ta-badge-scope-" not in _row_html(html, MISSING)
         assert 'data-scope=""' in _row_tag(html, MISSING)
 
-    def test_scope_column_header(self, client, scoped):
-        assert "<th>Scope</th>" in client.get("/files").get_data(as_text=True)
+    def test_scope_model_cost_shareable_columns_removed(self, client, scoped):
+        html = client.get("/files").get_data(as_text=True)
+        for h in ("Scope", "Model", "Cost", "Shareable"):
+            assert f"<th>{h}</th>" not in html
 
     def test_text_filter_data_matches_scope(self, client, scoped):
         html = client.get("/files").get_data(as_text=True)

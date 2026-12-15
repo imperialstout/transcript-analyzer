@@ -1,5 +1,5 @@
 """analyzer.period: covered-range dating helpers for Slack canvas summaries."""
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 

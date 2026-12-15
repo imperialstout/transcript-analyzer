@@ -32,6 +32,7 @@ Design choices:
 """
 
 import argparse
+import logging
 import re
 import sys
 from datetime import date, datetime, timedelta
@@ -46,6 +47,8 @@ from . import period
 from . import prompts as prompts_mod
 from .config import CONFIG, model_for
 from .filesystem import write_text
+
+logger = logging.getLogger(__name__)
 
 _DAILY_PROMPTS_PATH = (
     CONFIG.analyzed_path.parent / "dailyAndWeeklyPrompts.md"
@@ -167,10 +170,16 @@ def _head_meta(path: Path) -> dict:
     """Parsed frontmatter from the head of the file ({} if none/unreadable)."""
     try:
         with path.open("r", encoding="utf-8") as fh:
-            head = fh.read(2048)
+            head = fh.read(period._HEAD_BYTES)
     except OSError:
         return {}
-    return frontmatter.parse(head)[0]
+    meta = frontmatter.parse(head)[0]
+    if not meta and re.search(r"^period_", head, re.MULTILINE):
+        logger.debug(
+            "period_* in %s ignored: frontmatter not closed within the first %d chars; "
+            "treating as a single day", path.name, period._HEAD_BYTES,
+        )
+    return meta
 
 
 def _period(path: Path) -> tuple[date, date] | None:
@@ -448,14 +457,18 @@ def _slack_request_span(
     """
     if analyzed_path is None:
         return gap_start, gap_end
-    workdays = [
-        d for i in range((gap_end - gap_start).days + 1)
-        if (d := gap_start + timedelta(days=i)).weekday() < 5
-    ]
     covered = _slack_covered_days(analyzed_path)
-    if not covered.intersection(workdays):
+
+    def _workdays(first: date) -> list[date]:
+        return [
+            d for i in range((gap_end - first).days + 1)
+            if (d := first + timedelta(days=i)).weekday() < 5
+        ]
+
+    if not covered.intersection(_workdays(gap_start)):
         return gap_start, gap_end
-    uncovered = [d for d in workdays if d not in covered]
+    # gap_start is the prior pulse's own day: it needs no Slack, so it can't be "uncovered".
+    uncovered = [d for d in _workdays(gap_start + timedelta(days=1)) if d not in covered]
     if not uncovered:
         return None
     return uncovered[0], uncovered[-1]
@@ -802,9 +815,13 @@ def run(
         print("\n".join(lines), file=sys.stderr)
         return 1
 
+    # One anchor for the whole run: a run crossing midnight must select and
+    # archive-guard against the same weekly window.
+    anchor_date = target_date or date.today()
+
     try:
         files = _files_for_mode(
-            mode, analyzed_path, week=week, target_date=target_date, root_only=root_only,
+            mode, analyzed_path, week=week, target_date=anchor_date, root_only=root_only,
             scopes=_MODE_SCOPES[mode],
         )
     except file_tags.TagStoreUnreadable as e:
@@ -818,7 +835,6 @@ def run(
         print(f"No [ANALYZED] files found for {label} — nothing to synthesize.")
         return 0
 
-    anchor_date = target_date or date.today()
     priors, gap_days = _build_prior_context(mode, analyzed_path, anchor_date)
 
     # Career is INCREMENTAL: it never archives, so the full set grows without
@@ -969,7 +985,7 @@ def run(
         )
         return 1
 
-    out_name = _output_filename(mode, target_date=target_date)
+    out_name = _output_filename(mode, target_date=anchor_date)
     out_path = analyzed_path / out_name
     write_text(out_path, text)
     print(f"Synthesis written → {out_name}")
@@ -992,10 +1008,13 @@ def run(
     to_archive = files
     if mode == "weekly":
         _, window_end, _ = _weekly_window(anchor_date, week)
+        archive_root = analyzed_path / "_Archive"
         to_archive = []
         for f in files:
             rng = _period(f)
             if rng and rng[1] > window_end:
+                if archive_root in f.parents:
+                    continue  # already archived; never a candidate to move
                 print(f"  kept in place (range ends {rng[1].isoformat()}, after this week's window) → {f.name}")
             else:
                 to_archive.append(f)

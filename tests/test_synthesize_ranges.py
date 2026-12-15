@@ -2,6 +2,7 @@
 import dataclasses
 import importlib.util
 import json
+import logging
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -205,6 +206,36 @@ def test_weekly_bundles_but_does_not_archive_a_range_ending_after_the_window(ana
     assert not (analyzed / "_Archive" / "2026-12").exists()
 
 
+def test_weekly_selection_and_archive_guard_share_one_anchor_date(analyzed, run_env, monkeypatch):
+    # A run crossing midnight Sun->Mon must not select against one week and guard
+    # the archive against the next: the second today() would put window_end past
+    # 12-03 and archive a range the selection treated as still open.
+    class _CrossingMidnight(date):
+        calls = 0
+
+        @classmethod
+        def today(cls):
+            cls.calls += 1
+            return date(2026, 11, 29) if cls.calls == 1 else date(2026, 12, 7)
+
+    monkeypatch.setattr(syn, "date", _CrossingMidnight)
+    r = _range(analyzed, "Canvas", "2026-11-28", "2026-12-03")
+    assert syn.run("weekly") == 0
+    assert r.exists() and r.parent == analyzed
+
+
+def test_weekly_does_not_announce_keeping_an_already_archived_range(analyzed, run_env, capsys):
+    in_root = _range(analyzed, "Root canvas", "2026-11-28", "2026-12-03", stamp="2026-12-04T09-00-00")
+    archived = _range(analyzed / "_Archive" / "2026-12", "Archived canvas", "2026-11-27", "2026-12-02",
+                      stamp="2026-12-04T09-00-01")
+    assert syn.run("weekly", target_date=SUN) == 0
+    out = capsys.readouterr().out
+    assert out.count("kept in place") == 1
+    assert f"→ {in_root.name}" in out
+    assert f"→ {archived.name}" not in out
+    assert archived.exists()
+
+
 def test_back_dated_mid_week_weekly_keeps_range_ending_after_anchor(analyzed, run_env):
     r = _range(analyzed, "Canvas", "2026-11-24", "2026-11-26")
     assert syn.run("weekly", target_date=WED) == 0
@@ -374,6 +405,22 @@ def test_gap_advisory_narrows_from_both_ends(analyzed, capsys):
     assert "request a summary for 2026-12-03 through 2026-12-04" in out
 
 
+def test_gap_advisory_does_not_request_slack_for_the_prior_pulse_day(analyzed, capsys):
+    # Last pulse 12-01: that day already has a pulse. Slack covering 12-02..today
+    # leaves nothing to request.
+    _canvas(analyzed, "2026-12-02", "2026-12-08")
+    out = _advisory(capsys, analyzed_path=analyzed)
+    assert "ADVISORY" in out
+    assert "Slack" not in out and "request a summary" not in out
+
+
+def test_gap_advisory_narrowing_starts_after_the_prior_pulse_day(analyzed, capsys):
+    _canvas(analyzed, "2026-12-02", "2026-12-04")
+    out = _advisory(capsys, analyzed_path=analyzed)
+    assert "request a summary for 2026-12-07 through 2026-12-08" in out
+    assert "2026-12-01" not in out.split("request a summary")[1]
+
+
 def test_gap_advisory_ignores_non_analyzed_slack_files(analyzed, capsys):
     before = _advisory(capsys)
     _mk(analyzed, "2026-12-08T09-00-00 - Slack Canvas - 2026-12-05 [SHAREABLE].md",
@@ -389,6 +436,33 @@ def test_run_passes_analyzed_path_to_gap_advisory(analyzed, run_env, capsys):
     out = capsys.readouterr().out
     assert "ADVISORY: Last daily pulse was 7 days ago (2026-12-01)" in out
     assert "request a summary for 2026-12-08 through 2026-12-08" in out
+
+
+# ---- header-read limit ----------------------------------------------------
+
+
+def test_head_meta_honours_the_shared_period_header_limit(analyzed, monkeypatch):
+    f = _range(analyzed, "Canvas", "2026-11-28", "2026-12-03")
+    assert syn._head_meta(f).get("period_start") is not None
+    monkeypatch.setattr(syn.period, "_HEAD_BYTES", 20)
+    assert syn._head_meta(f) == {}
+
+
+def test_period_in_unclosed_oversized_frontmatter_falls_back_and_logs(analyzed, caplog):
+    pad = "".join(f"filler_{i}: {'x' * 40}\n" for i in range(60))  # pushes the closing --- past the head
+    f = _mk(analyzed, _name("2026-12-04T09-00-00", "Long", "2026-12-03"),
+            "---\nmeeting_date: 2026-12-03\nperiod_start: 2026-11-28\nperiod_end: 2026-12-03\n"
+            + pad + "---\nbody")
+    with caplog.at_level(logging.DEBUG, logger=syn.__name__):
+        assert syn._period(f) == (date(2026, 12, 3), date(2026, 12, 3))
+    assert any("period_" in r.getMessage() and f.name in r.getMessage() for r in caplog.records)
+
+
+def test_no_header_log_when_frontmatter_closes_in_the_head(analyzed, caplog):
+    f = _range(analyzed, "Canvas", "2026-11-28", "2026-12-03")
+    with caplog.at_level(logging.DEBUG, logger=syn.__name__):
+        assert syn._period(f) == (date(2026, 11, 28), date(2026, 12, 3))
+    assert not caplog.records
 
 
 # ---- corpus snapshot records period_* ------------------------------------

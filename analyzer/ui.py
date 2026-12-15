@@ -256,6 +256,31 @@ def _participants_for(path: Path | str) -> str:
     return value
 
 
+_PERIOD_CACHE: dict[str, tuple[float, tuple[str, str]]] = {}
+
+
+def _period_badge_for(path: Path | str) -> tuple[str, str]:
+    """(range label, period_source) for a multi-day covered range, ('', '') otherwise."""
+    from . import frontmatter, period
+    key = str(path)
+    try:
+        mtime = os.stat(key).st_mtime
+        cached = _PERIOD_CACHE.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        meta, _ = frontmatter.parse(_read_head(Path(key)))
+        value = ("", "")
+        if meta.get("period_start") and meta.get("period_end"):
+            rng = period.period_of(meta, None)
+            source = str(meta.get("period_source") or "")
+            if rng and (rng[0] != rng[1] or source == "explicit"):
+                value = (period.format_range(*rng), source)
+    except Exception:
+        return ("", "")
+    _PERIOD_CACHE[key] = (mtime, value)
+    return value
+
+
 def _is_archived(path: Path | str) -> bool:
     return "_Archive" in Path(path).parts
 
@@ -285,6 +310,7 @@ def _analyzed_files() -> list[dict]:
         program = overrides.get(output, "")
         program_admin = False
         out_path = analyzed_idx.get(unicodedata.normalize("NFC", output)) if output else None
+        period_label, period_source = _period_badge_for(out_path) if out_path else ("", "")
         src_path = source_idx.get(unicodedata.normalize("NFC", src))
         if not program and out_path:
             try:
@@ -301,6 +327,8 @@ def _analyzed_files() -> list[dict]:
             "output_path": str(out_path) if out_path else "",
             "archived": _is_archived(out_path) if out_path else False,
             "participants": _participants_for(out_path) if out_path else "",
+            "period_label": period_label,
+            "period_source": period_source,
             "source_path": str(src_path) if src_path else "",
             "shareable": entry.get("shareable_filename", ""),
             "category": entry.get("category") or entry.get("prompt_key", ""),
@@ -780,6 +808,8 @@ _HTML = """\
   .ta-badge-scope-other-client { background: #fff3e0; color: var(--slds-g-color-warning-2, #dd7a01); }
   .ta-badge-scope-personal     { background: #f5eafb; color: #6b3fa0; border: 1px solid #d9bdf0; }
   .ta-badge-archived  { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); font-size: 10px; margin-left: 6px; vertical-align: 1px; }
+  .ta-badge-range       { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); font-size: 10px; margin-left: 6px; vertical-align: 1px; }
+  .ta-badge-check-dates { background: #fff3e0; color: var(--slds-g-color-warning-2, #dd7a01); font-size: 10px; margin-left: 6px; vertical-align: 1px; cursor: help; }
 
   /* ── Job panel ── */
   #job-status {
@@ -1220,6 +1250,8 @@ _HTML = """\
   .slds-color-scheme_dark .ta-badge-expired   { background: #3a1a1a; color: #f87171; }
   .slds-color-scheme_dark .ta-badge-dropped   { background: #2a2a2a; color: #888; }
   .slds-color-scheme_dark .ta-badge-archived  { background: #2a2a2a; color: #888; }
+  .slds-color-scheme_dark .ta-badge-range       { background: #2a2a2a; color: #888; }
+  .slds-color-scheme_dark .ta-badge-check-dates { background: #2e1e00; color: #f5a623; }
   .slds-color-scheme_dark .ta-badge-scope-siemens      { background: #0e2a45; color: #60b0f4; }
   .slds-color-scheme_dark .ta-badge-scope-internal     { background: #2a2a2a; color: #888; }
   .slds-color-scheme_dark .ta-badge-scope-other-client { background: #2e1e00; color: #f5a623; }
@@ -1788,6 +1820,8 @@ _HOME_BODY = """\
           <a class="ta-quick-link" href="/open-file?back=files&path={{ r.output_path|urlencode }}" title="Open analysis — {{ r.output_path }}">{{ r.output or r.source }}</a>
           {% if r.archived %}<span class="ta-badge ta-badge-archived" title="In Analyzed/_Archive — consumed by a Daily/Weekly synthesis">archived</span>{% endif %}
           {% if r.scope and r.scope != "siemens" %}<span class="ta-badge ta-badge-scope-{{ r.scope }}" title="Scope source: {{ r.scope_source }}">{{ r.scope }}</span>{% endif %}
+          {% if r.period_label %}<span class="ta-badge ta-badge-range" title="Covered range ({{ r.period_source or 'unknown' }})">{{ r.period_label }}</span>{% endif %}
+          {% if r.period_label and r.period_source == "model" %}<span class="ta-badge ta-badge-check-dates" title="Covered range was inferred by the model — verify">check dates</span>{% endif %}
         {% else %}
           <span title="{{ r.source }} (analysis file not found)">{{ r.output or r.source }}</span>
         {% endif %}

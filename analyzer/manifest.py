@@ -115,12 +115,22 @@ def record_synthesis(
     return entry
 
 
-def record_plaud_sync(manifest_key: str, *, source_filename: str) -> dict:
+def record_plaud_sync(
+    manifest_key: str,
+    *,
+    source_filename: str,
+    start_at: str | None = None,
+    duration_secs: int | None = None,
+) -> dict:
     """Manifest entry for a Plaud recording downloaded to the inbox.
 
     Keyed by `plaud:<id>` so re-runs skip the recording even after the
     transcript file has moved to _Processed/. The transcript pipeline adds
     its own entry keyed by filename once analysis completes.
+
+    ``start_at`` (ISO-8601 UTC) and ``duration_secs`` are the recording's true
+    start/length, used to match it to a calendar event; omitted when unknown so
+    older entries and entries that couldn't fetch them keep the same shape.
     """
     m = load()
     entry = {
@@ -128,9 +138,26 @@ def record_plaud_sync(manifest_key: str, *, source_filename: str) -> dict:
         "mode": "plaud-sync",
         "source_filename": source_filename,
     }
+    if start_at:
+        entry["start_at"] = start_at
+    if duration_secs is not None:
+        entry["duration_secs"] = duration_secs
     m[manifest_key] = entry
     _write(m)
     return entry
+
+
+def set_plaud_meta(manifest_key: str, *, start_at: str, duration_secs: int | None) -> None:
+    """Merge start/duration into an existing `plaud:<id>` entry, keeping its other fields."""
+    m = load()
+    entry = m.get(manifest_key)
+    if not isinstance(entry, dict):
+        return
+    entry = {**entry, "start_at": start_at}
+    if duration_secs is not None:
+        entry["duration_secs"] = duration_secs
+    m[manifest_key] = entry
+    _write(m)
 
 
 def record_note(source_filename: str, *, output_filename: str) -> dict:

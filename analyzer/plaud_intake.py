@@ -15,7 +15,8 @@ import json
 import re
 import subprocess
 import sys
-from datetime import date
+import unicodedata
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import manifest as manifest_mod
@@ -154,6 +155,109 @@ def _inbox_filename(recording: dict) -> str:
     return f"{d} - {title} - {d}.txt"
 
 
+_DURATION_RE = re.compile(r"(?:\d+h)?(?:\d+m)?(?:\d+s)?")
+_DETAIL_RE = re.compile(r"^\s*(start_at|duration):\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _parse_file_details(output: str) -> dict | None:
+    """Parse `plaud file <id>` stdout into {start_at, duration_secs}.
+
+    Output is `key:   value` lines; `start_at` is a naive UTC timestamp
+    (`2026-07-29T14:04:10.250000`) and `duration` is `1h02m05s`-style. Returns
+    None unless `start_at` parses; a missing/unparseable duration becomes None.
+    """
+    fields = {m.group(1): m.group(2) for m in _DETAIL_RE.finditer(output or "")}
+    raw_start = fields.get("start_at")
+    if not raw_start:
+        return None
+    try:
+        start = datetime.fromisoformat(raw_start.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    start = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start.astimezone(timezone.utc)
+
+    raw_dur = fields.get("duration", "")
+    duration_secs = _parse_duration_seconds(raw_dur) if raw_dur and _DURATION_RE.fullmatch(raw_dur) else None
+    return {"start_at": start.isoformat(), "duration_secs": duration_secs}
+
+
+def recording_meta(recording_id: str, plaud_bin: str | None = None) -> dict | None:
+    """True start time and length of a recording via `plaud file <id>` (~1s).
+
+    Best effort: returns None on any failure and never raises.
+    """
+    try:
+        result = _run(["file", recording_id], plaud_bin or CONFIG.plaud_bin, timeout=30)
+        if result.returncode != 0:
+            return None
+        return _parse_file_details(result.stdout)
+    except Exception:
+        return None
+
+
+def _plaud_entry_for_source(source_filename: str) -> tuple[str, dict] | None:
+    """The `(plaud:<id> key, entry)` whose inbox filename matches, NFC/casefold-exact."""
+    def norm(s: str) -> str:
+        return unicodedata.normalize("NFC", s).casefold()
+
+    want = norm(source_filename or "")
+    if not want:
+        return None
+    try:
+        entries = manifest_mod.load()
+    except (OSError, ValueError):
+        return None
+    for key, entry in entries.items():
+        if not key.startswith("plaud:") or not isinstance(entry, dict):
+            continue
+        name = entry.get("source_filename")
+        if isinstance(name, str) and name and norm(name) == want:
+            return key, entry
+    return None
+
+
+def recording_id_for_source(source_filename: str) -> str | None:
+    """Plaud recording id for an inbox source filename, or None if it isn't a Plaud download."""
+    found = _plaud_entry_for_source(source_filename)
+    return found[0][len("plaud:"):] if found else None
+
+
+def start_for_source(
+    source_filename: str, *, fetch_if_missing: bool = False
+) -> tuple[datetime | None, int | None]:
+    """`(start_utc, duration_secs)` for a Plaud-sourced file; `(None, None)` when unknown.
+
+    The manifest wins. The CLI is called only when `fetch_if_missing` is set and
+    the entry lacks a start time, and a successful fetch is written back.
+    """
+    found = _plaud_entry_for_source(source_filename)
+    if not found:
+        return None, None
+    key, entry = found
+
+    start_raw, duration_secs = entry.get("start_at"), entry.get("duration_secs")
+    if not isinstance(duration_secs, int) or isinstance(duration_secs, bool):
+        duration_secs = None
+
+    if not start_raw and fetch_if_missing:
+        meta = recording_meta(key[len("plaud:"):])
+        if meta:
+            start_raw = meta["start_at"]
+            if meta["duration_secs"] is not None:
+                duration_secs = meta["duration_secs"]
+            manifest_mod.set_plaud_meta(key, start_at=start_raw, duration_secs=meta["duration_secs"])
+
+    start = None
+    if isinstance(start_raw, str):
+        try:
+            start = datetime.fromisoformat(start_raw)
+        except ValueError:
+            start = None
+        else:
+            start = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start.astimezone(timezone.utc)
+    return start, duration_secs
+
+
 def sync(days: int = 1, plaud_bin: str = "plaud") -> int:
     """Pull unprocessed recordings from the past `days` days into the inbox.
 
@@ -271,7 +375,13 @@ def sync(days: int = 1, plaud_bin: str = "plaud") -> int:
         # Record in manifest so re-runs skip this recording even after the
         # transcript file moves to _Processed/. The transcript pipeline will
         # record its own entry keyed by filename once analysis completes.
-        manifest_mod.record_plaud_sync(manifest_key, source_filename=filename)
+        meta = recording_meta(rec_id, plaud_bin=plaud_bin) or {}
+        manifest_mod.record_plaud_sync(
+            manifest_key,
+            source_filename=filename,
+            start_at=meta.get("start_at"),
+            duration_secs=meta.get("duration_secs") if meta.get("duration_secs") is not None else duration_secs,
+        )
         print(f"[plaud] → {filename}")
         downloaded += 1
 

@@ -84,6 +84,21 @@ def _key_span(lines: list[str], start: int, stop: int, key: str) -> tuple[int, i
     return None
 
 
+def drop_fields(text: str, keys) -> str:
+    """Return `text` with each of `keys` (and continuation lines) removed from the frontmatter."""
+    block = find_block(text)
+    if block is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    open_idx, close_idx = block
+    for key in keys:
+        span = _key_span(lines, open_idx + 1, close_idx, key)
+        if span is not None:
+            del lines[span[0] : span[1]]
+            close_idx -= span[1] - span[0]
+    return "".join(lines)
+
+
 def set_fields(text: str, **fields) -> str:
     """Return `text` with `fields` written into its frontmatter block.
 

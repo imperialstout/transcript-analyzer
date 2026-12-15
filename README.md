@@ -621,7 +621,21 @@ chmod +x ~/code/transcript-analyzer/bin/slack_to_notes.sh
 ~/code/transcript-analyzer/bin/slack_to_notes.sh
 ```
 
-The script prepends the required date, workstream (`Siemens All Projects`), and meeting type headers, then writes a `.md` file directly into your Drive notes folder. The notes intake pipeline picks it up on the next Run Analysis — no Google Doc, no download, no manual move.
+The script prepends the required date, `Covers:` range, workstream (`Siemens All Projects`), and meeting type headers, then writes a `.md` file directly into your Drive notes folder. The notes intake pipeline picks it up on the next Run Analysis — no Google Doc, no download, no manual move.
+
+### Covered range flags
+
+A summary is dated by the days it covers, not the day you ran it. The file is named `{end} Slack Canvas (covers {start} to {end}).md`, and `meeting_date` is the end date.
+
+```bash
+slack_to_notes.sh [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--force]
+```
+
+- `--to` — last day covered. Default: today on a weekday from 15:00, otherwise the previous workday (Mon → Fri, Sat/Sun → Fri).
+- `--from` — first day covered. Default: the day after the newest Slack summary already in the notes folder (including `_Processed`), else `--to`. Never later than an explicit `--to`.
+- `--force` — overwrite an existing note with the same name.
+
+The dashboard's Slack Paste form uses the same defaults. Re-pasting a range that matches an already-analyzed summary opens a confirm page; on Confirm the old analysis moves to `_Superseded/` and the new paste is analyzed. Pulses that bundled the old file are not regenerated.
 
 ### macOS Shortcut (one-tap version)
 

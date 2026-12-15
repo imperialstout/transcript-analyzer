@@ -58,9 +58,10 @@ def source_date(name: str) -> date | None:
 def has_conflicting_dates(name: str) -> bool:
     """True if the basename carries two or more *different* dates.
 
-    A range canvas (`2026-11-04 to 2026-11-09 …`) or a late download (run-stamp
-    plus the real meeting date) has no single authoritative date, so callers
-    must not let the filename override the model.
+    A late download (run-stamp plus the real meeting date) or an unparsed range
+    has no single authoritative date, so callers must not let the filename
+    override the model. Explicit Slack ranges are handled before this check
+    (`period.covered_range` in `identity.stamp`), so they never reach it.
     """
     name = Path(name).name
     found = set(_DATE.findall(name))

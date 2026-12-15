@@ -42,20 +42,6 @@ def _coerce_date(value) -> dt.date | None:
     return None
 
 
-def _drop_fields(text: str, keys) -> str:
-    block = frontmatter.find_block(text)
-    if block is None:
-        return text
-    lines = text.splitlines(keepends=True)
-    open_idx, close_idx = block
-    for key in keys:
-        span = frontmatter._key_span(lines, open_idx + 1, close_idx, key)
-        if span is not None:
-            del lines[span[0] : span[1]]
-            close_idx -= span[1] - span[0]
-    return "".join(lines)
-
-
 def _model_range(meta: dict, meeting_date, manifest_key: str, today: dt.date):
     """The model-emitted (start, end) if acceptable for this file, else None."""
     start = _coerce_date(meta.get("period_start"))
@@ -127,7 +113,7 @@ def stamp(text: str, manifest_key: str, *, reconcile_date: bool = True) -> Stamp
             )
         else:
             # Back-compat: a file without an accepted range carries no period fields.
-            stamped = _drop_fields(stamped, _PERIOD_KEYS)
+            stamped = frontmatter.drop_fields(stamped, _PERIOD_KEYS)
 
     stamped = frontmatter.set_fields(stamped, **fields)
     return StampResult(stamped, stamped != text, date_corrected, model_date, source_date, True)

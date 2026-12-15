@@ -11,6 +11,7 @@ from . import config as cfg_mod
 from . import drive_client
 from . import filesystem as fs
 from . import filing
+from . import frontmatter
 from . import identity
 from . import manifest
 from . import notes_intake
@@ -66,7 +67,12 @@ def _update_program_reference(reference_updates_section: str) -> None:
 
 
 def _stamp_identity(
-    text: str, manifest_key: str, label: str, *, reconcile_date: bool = True
+    text: str,
+    manifest_key: str,
+    label: str,
+    *,
+    reconcile_date: bool = True,
+    personal: bool = False,
 ) -> str:
     """Stamp identity fields into `text`; on any problem return it unchanged.
 
@@ -76,19 +82,79 @@ def _stamp_identity(
     try:
         result = identity.stamp(text, manifest_key, reconcile_date=reconcile_date)
     except Exception as e:
+        # A YAML error message can quote the title line, so personal items get
+        # the exception type only.
+        if personal or fs.presumed_personal(manifest_key, text):
+            who, detail = fs.personal_label(manifest_key), type(e).__name__
+        else:
+            who, detail = manifest_key, f"{type(e).__name__}: {e}"
         print(
-            f"  WARNING: {label} {manifest_key}: identity stamp failed "
-            f"({type(e).__name__}: {e}); writing unstamped",
+            f"  WARNING: {label} {who}: identity stamp failed ({detail}); writing unstamped",
             file=sys.stderr,
         )
         return text
     if not result.has_block:
+        who = (
+            fs.personal_label(manifest_key)
+            if personal or fs.presumed_personal(manifest_key, text)
+            else manifest_key
+        )
         print(
-            f"  WARNING: {label} {manifest_key}: no frontmatter block found; "
+            f"  WARNING: {label} {who}: no frontmatter block found; "
             f"writing unstamped",
             file=sys.stderr,
         )
     return result.text
+
+
+def _never_personal(scope: str, what: str) -> None:
+    """Defense in depth: refuse to produce a derived artifact for a personal item.
+
+    The `if personal` branches already skip these steps; this makes a future
+    refactor that reorders them fail loudly instead of leaking.
+    """
+    if scope == "personal":
+        raise RuntimeError(f"refusing {what} for a personal-scope item")
+
+
+def _quarantine_notice(manifest_key: str, source: str, extra: str = "") -> None:
+    print(
+        f"PERSONAL scope: quarantined {fs.personal_label(manifest_key)} -> {fs.PERSONAL_DIR} "
+        f"(no shareable/alerts/signals{extra}) [scope source: {source}]"
+    )
+
+
+def _failed_line(prefix: str, manifest_key: str, personal: bool, e: Exception) -> None:
+    # Exception text routinely embeds the source path or quoted content.
+    if personal:
+        msg = f"{prefix} FAILED: {fs.personal_label(manifest_key)}: {type(e).__name__} (details withheld)"
+    else:
+        msg = f"{prefix} FAILED: {type(e).__name__}: {e}"
+    print(f"  {msg}", file=sys.stderr)
+
+
+def _move_fuzzy_personal_source(src: Path) -> None:
+    """A re-dropped source whose analysis is already quarantined: file it under
+    _Processed/_Personal/ so the raw personal transcript doesn't linger in the
+    inbox. Best-effort; the title is never logged."""
+    try:
+        _, meeting_date = filing.build_output_filename(src.name)
+        fs.move_to_processed(src, meeting_date, personal=True)
+        print("  (skipping personal item — already analyzed; source moved to _Processed/_Personal)")
+    except Exception as e:
+        # strerror, not str(e): an OSError's str() embeds the (title-bearing) path.
+        reason = getattr(e, "strerror", None) or e
+        print(
+            f"  WARNING: personal item already analyzed but source move failed "
+            f"({type(e).__name__}: {reason}); left in inbox",
+            file=sys.stderr,
+        )
+
+
+def _shareable_skipped_notice(prefix: str) -> None:
+    # A "default" scope means nothing affirmed it (no model/manual/rules/path
+    # label), so we can't be sure it isn't personal; don't produce a shareable.
+    print(f"  {prefix} shareable skipped: scope not affirmed (no model/manual/rule scope)")
 
 
 def _extract_reference_updates(analysis_text: str) -> str:
@@ -287,6 +353,8 @@ def _main_locked(cfg, force: bool) -> int:
     if pending_docs:
         print(f"Found {len(pending_docs)} pending document(s) in {cfg.docs_path}.")
         for i, doc in enumerate(pending_docs, 1):
+            # Manual-sidecar pre-check; refined once the analysis' scope resolves.
+            log_personal = fs.presumed_personal(doc.name)
             try:
                 # Image files go straight to vision; PDFs try text first.
                 if fs.is_image_document(doc):
@@ -338,22 +406,38 @@ def _main_locked(cfg, force: bool) -> int:
                 output_filename, doc_date = filing.build_output_filename(
                     doc.name, extension=".md"
                 )
-                output_path = cfg.analyzed_path / output_filename
                 stamped_text = _stamp_identity(
                     analysis_text, doc.name, "doc analysis", reconcile_date=False
                 )
-                fs.write_text(output_path, stamped_text)
-                print(
-                    f"  [doc {i}/{len(pending_docs)}] {doc.name} → {output_filename} "
-                    f"({duration:.1f}s)"
+                # Resolve scope BEFORE anything is written so a personal item is
+                # never filed outside _Personal, even briefly.
+                scope, scope_source = fs.resolve_scope(stamped_text, doc.name)
+                personal = scope == "personal"
+                log_personal = personal
+                output_path = (
+                    cfg.analyzed_path / fs.PERSONAL_DIR / output_filename
+                    if personal
+                    else cfg.analyzed_path / output_filename
                 )
+                fs.write_text(output_path, stamped_text)
+                if personal:
+                    print(f"  [doc {i}/{len(pending_docs)}] analyzed ({duration:.1f}s)")
+                    _quarantine_notice(doc.name, scope_source, extra="/program-reference")
+                else:
+                    print(
+                        f"  [doc {i}/{len(pending_docs)}] {doc.name} → {output_filename} "
+                        f"({duration:.1f}s)"
+                    )
 
                 # Reference update pass — extract durable facts and rewrite
                 # [PROGRAM REFERENCE].md. Best-effort: failure here does NOT
                 # prevent recording the document analysis.
                 ref_updates = _extract_reference_updates(analysis_text)
-                if ref_updates and ref_updates.lower() != "none.":
+                if personal:
+                    pass  # personal facts must never reach the shared program reference
+                elif ref_updates and ref_updates.lower() != "none.":
                     try:
+                        _never_personal(scope, "program-reference update")
                         _update_program_reference(ref_updates)
                         print(f"  [doc {i}/{len(pending_docs)}] program reference updated")
                     except Exception as e:
@@ -367,8 +451,13 @@ def _main_locked(cfg, force: bool) -> int:
 
                 # Shareable pass — same best-effort pattern as transcripts.
                 shareable_name = None
-                if cfg.shareable_enabled:
+                share = cfg.shareable_enabled and not personal
+                if share and scope_source == "default":
+                    share = False
+                    _shareable_skipped_notice(f"[doc {i}/{len(pending_docs)}]")
+                if share:
                     try:
+                        _never_personal(scope, "shareable pass")
                         shareable_text = redactor.redact(
                             stamped_text,
                             model=cfg.redaction_model,
@@ -398,14 +487,20 @@ def _main_locked(cfg, force: bool) -> int:
                 )
 
                 # Move processed doc to docs/_Processed/<YYYY-MM>/
-                target_dir = cfg.docs_processed_path / f"{doc_date.year:04d}-{doc_date.month:02d}"
+                processed_root = (
+                    cfg.docs_processed_path / fs.PERSONAL_DIR
+                    if personal
+                    else cfg.docs_processed_path
+                )
+                target_dir = processed_root / f"{doc_date.year:04d}-{doc_date.month:02d}"
                 target_dir.mkdir(parents=True, exist_ok=True)
                 target = target_dir / doc.name
                 if not target.exists():
                     doc.rename(target)
                 else:
                     print(
-                        f"  [doc {i}/{len(pending_docs)}] WARNING: {doc.name} already in "
+                        f"  [doc {i}/{len(pending_docs)}] WARNING: "
+                        f"{fs.personal_label(doc.name) if personal else doc.name} already in "
                         f"_Processed — source left in place",
                         file=sys.stderr,
                     )
@@ -414,10 +509,7 @@ def _main_locked(cfg, force: bool) -> int:
                 total_cost += manifest.load().get(doc.name, {}).get("cost_usd", 0.0)
 
             except Exception as e:
-                print(
-                    f"  [doc {i}/{len(pending_docs)}] FAILED: {type(e).__name__}: {e}",
-                    file=sys.stderr,
-                )
+                _failed_line(f"[doc {i}/{len(pending_docs)}]", doc.name, log_personal, e)
                 docs_failed += 1
 
         existing_manifest = manifest.load()
@@ -430,11 +522,16 @@ def _main_locked(cfg, force: bool) -> int:
 
     candidates: list = []
     fuzzy_skipped: list[str] = []
+    fuzzy_personal: list = []
     for txt in txts:
         if manifest.is_recorded(txt.name, existing_manifest):
             continue
-        if not force and fs.fuzzy_is_analyzed(txt):
-            fuzzy_skipped.append(txt.name)
+        match = None if force else fs.fuzzy_match(txt)
+        if match is not None:
+            if fs.is_personal_output(match):
+                fuzzy_personal.append(txt)
+            else:
+                fuzzy_skipped.append(txt.name)
             continue
         candidates.append(txt)
 
@@ -442,6 +539,8 @@ def _main_locked(cfg, force: bool) -> int:
         print(f"Skipped {gdoc_count} .gdoc file(s) (waiting on Zap update to .txt).")
     for name in fuzzy_skipped:
         print(f"  (skipping {name} — fuzzy-matched against an existing Analyzed/ file)")
+    for txt in fuzzy_personal:
+        _move_fuzzy_personal_source(txt)
 
     n = len(candidates)
     print(f"Found {n} unanalyzed transcript{'s' if n != 1 else ''}.")
@@ -457,6 +556,8 @@ def _main_locked(cfg, force: bool) -> int:
     redact_instruction = prompt_library.get("REDACT")
 
     for i, src in enumerate(candidates, 1):
+        # Manual-sidecar pre-check; refined once the analysis' scope resolves.
+        log_personal = fs.presumed_personal(src.name)
         try:
             transcript = fs.read_text(src, drive_service=drive_service)
 
@@ -473,14 +574,21 @@ def _main_locked(cfg, force: bool) -> int:
                     f"placeholder; leaving in place to retry next run"
                 )
 
+            router_personal = False
             if use_routing:
                 prompt_key = router.classify(transcript, model=cfg.classifier_model)
+                router_personal = router.looks_personal(
+                    transcript, model=cfg.classifier_model
+                )
+                log_personal = log_personal or router_personal
             else:
                 prompt_key = cfg.default_prompt_key
             prompt_body, prompt_key = _resolve_prompt(prompt_library, prompt_key, cfg)
             model = cfg_mod.model_for(prompt_key)
             category = prompt_key if use_routing else None
-            print(f"  [{i}/{n}] {src.name} → {prompt_key} ({model})")
+            # The source name waits for the done line: a model-only `personal`
+            # label isn't known until the analysis comes back.
+            print(f"  [{i}/{n}] → {prompt_key} ({model})")
 
             t0 = time.monotonic()
             result = analyze_backend.analyze(
@@ -495,17 +603,43 @@ def _main_locked(cfg, force: bool) -> int:
             duration = time.monotonic() - t0
 
             output_filename, meeting_date = filing.build_output_filename(src.name)
-            output_path = cfg.analyzed_path / output_filename
-            analysis_text = _stamp_identity(result.text, src.name, "analysis")
+            analysis_text = _stamp_identity(
+                result.text, src.name, "analysis", personal=router_personal
+            )
+            # Resolve scope BEFORE anything is written so a personal item is
+            # never filed outside _Personal, even briefly. A model-only `personal`
+            # label quarantines too (fail closed); a manual sidecar scope wins.
+            scope, scope_source = fs.resolve_scope(analysis_text, src.name)
+            # Either the router screen or the model saying personal quarantines;
+            # only a manual sidecar scope overrides the router. Stamped as a
+            # model scope so a later scope_resolution of the file agrees.
+            if router_personal and scope_source != "manual":
+                analysis_text = frontmatter.set_fields(analysis_text, scope="personal")
+                scope, scope_source = "personal", "model"
+                print(f"  [{i}/{n}] router screen flagged personal; scope forced to personal")
+            personal = scope == "personal"
+            log_personal = personal
+            output_path = (
+                cfg.analyzed_path / fs.PERSONAL_DIR / output_filename
+                if personal
+                else cfg.analyzed_path / output_filename
+            )
             fs.write_text(output_path, analysis_text)
+            if personal:
+                _quarantine_notice(src.name, scope_source)
 
             # Shareable redaction pass — BEST-EFFORT by design. The internal
             # analysis is the primary artifact and already paid for, so a
             # redaction failure drops only the shareable file; it does not fail
             # the record or re-queue the (expensive) internal analysis.
             shareable_name = None
-            if cfg.shareable_enabled:
+            share = cfg.shareable_enabled and not personal
+            if share and scope_source == "default":
+                share = False
+                _shareable_skipped_notice(f"[{i}/{n}]")
+            if share:
                 try:
+                    _never_personal(scope, "shareable pass")
                     shareable_text = redactor.redact(
                         analysis_text,
                         model=cfg.redaction_model,
@@ -538,32 +672,50 @@ def _main_locked(cfg, force: bool) -> int:
             # Urgent signal extraction — BEST-EFFORT. Regex-scans the analysis for
             # Brad-directed action items and writes them to brief-state as urgent
             # inbox candidates so the UI can surface them without waiting for the pulse.
-            urgent_count = alerts.extract_from_file(analysis_text, output_filename)
+            urgent_count = 0
+            if not personal:
+                _never_personal(scope, "alert extraction")
+                urgent_count = alerts.extract_from_file(analysis_text, output_filename)
             if urgent_count:
                 print(f"  [{i}/{n}] {urgent_count} urgent candidate(s) extracted")
 
             # Signal extraction — BEST-EFFORT. Extracts 1–5 Brad-relevant
             # candidates into brief-state inbox for triage in the UI.
-            try:
-                from .signal_extract import extract_signals_from_file
-                from .program_pulse import classify_program
-                prog_key = classify_program(output_path)
-                if prog_key != "_admin":
-                    extract_signals_from_file(output_path, program_key=prog_key, model=model)
-            except Exception as _sig_err:
-                print(f"  [{i}/{n}] signal extraction failed (non-fatal): {_sig_err}", file=sys.stderr)
+            # Skipped entirely for personal. Admin-classified files stay skipped
+            # whatever their scope; otherwise a non-siemens scope tags the
+            # candidates with the scope itself instead of a program key.
+            if not personal:
+                try:
+                    _never_personal(scope, "signal extraction")
+                    from .signal_extract import extract_signals_from_file
+                    from .program_pulse import classify_program
+                    prog_key = classify_program(output_path)
+                    if prog_key != "_admin":
+                        extract_signals_from_file(
+                            output_path,
+                            program_key=prog_key if scope == "siemens" else scope,
+                            model=model,
+                        )
+                except Exception as _sig_err:
+                    print(f"  [{i}/{n}] signal extraction failed (non-fatal): {_sig_err}", file=sys.stderr)
 
-            fs.move_to_processed(src, meeting_date)
+            fs.move_to_processed(src, meeting_date, personal=personal)
             shareable_note = ", +shareable" if shareable_name else ""
             urgent_note = f", {urgent_count} urgent" if urgent_count else ""
             print(
-                f"  [{i}/{n}] done — filed as {output_filename} "
+                f"  [{i}/{n}] done — filed as "
+                f"{fs.personal_label(src.name) if personal else output_filename} "
                 f"(${cost:.2f}, {duration:.1f}s, "
                 f"cache_read={result.usage.cache_read_input_tokens}{shareable_note}{urgent_note})"
             )
             succeeded += 1
         except Exception as e:
-            print(f"  [{i}/{n}] FAILED: {type(e).__name__}: {e}", file=sys.stderr)
+            if log_personal:
+                _failed_line(f"[{i}/{n}]", src.name, True, e)
+            else:
+                # The routing line no longer names the source, so name it here.
+                print(f"  [{i}/{n}] source: {src.name}", file=sys.stderr)
+                print(f"  [{i}/{n}] FAILED: {type(e).__name__}: {e}", file=sys.stderr)
             failed += 1
 
     total_succeeded = succeeded + notes_filed + docs_succeeded

@@ -16,9 +16,28 @@ import pytest
 from analyzer import brief_state, claude_cli, file_tags, frontmatter, notes_intake
 from analyzer import config as cfg_mod
 
-from conftest import CANNED_ANALYSIS, CANNED_DOCUMENT, CANNED_REFERENCE, CANNED_SHAREABLE
+from conftest import CANNED_REFERENCE, CANNED_SHAREABLE
+from conftest import CANNED_ANALYSIS as _UNSCOPED_ANALYSIS
+from conftest import CANNED_DOCUMENT as _UNSCOPED_DOCUMENT
 
 SRC_NAME = "2026-05-04T09-00-00 - Weekly Design Sync.txt"
+
+# The shareable pass only runs when scope is affirmed (not the "default"
+# fallback), so the canned model outputs carry an explicit `scope: siemens`.
+CANNED_ANALYSIS = _UNSCOPED_ANALYSIS.replace(
+    "meeting_type: internal-sync\n", "meeting_type: internal-sync\nscope: siemens\n", 1
+)
+CANNED_DOCUMENT = _UNSCOPED_DOCUMENT.replace(
+    "meeting_type: other\n", "meeting_type: other\nscope: siemens\n", 1
+)
+
+
+@pytest.fixture(autouse=True)
+def _scoped_canned_outputs(request):
+    if "stub_claude" in request.fixturenames:
+        stub = request.getfixturevalue("stub_claude")
+        stub.texts["analyze"] = CANNED_ANALYSIS
+        stub.texts["document"] = CANNED_DOCUMENT
 
 
 def with_identity(text: str, key: str) -> str:
@@ -247,7 +266,7 @@ class TestRouting:
     def test_call_sequence_for_one_transcript(self, workcall, stub_claude, run_pipeline):
         workcall.add_transcript()
         run_pipeline()
-        assert stub_claude.kinds() == ["classify", "analyze", "redact", "signals"]
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze", "redact", "signals"]
 
     def test_classifier_uses_classifier_model_and_transcript_snippet(self, workcall, stub_claude, run_pipeline):
         workcall.add_transcript()
@@ -713,3 +732,599 @@ def test_notes_docs_and_transcripts_in_one_run(workcall, stub_claude, run_pipeli
     assert "All done. 3 succeeded, 0 failed." in out
     assert "(transcripts: 1/1; notes: 1/1; docs: 1/1)" in out
     assert len(workcall.manifest()) == 3
+
+
+# ---------------------------------------------------------------------------
+# Scope quarantine (Phase 2): `personal` never leaves the machine
+# ---------------------------------------------------------------------------
+
+def _with_scope(text: str, scope: str) -> str:
+    assert "scope: siemens\n" in text
+    return text.replace("scope: siemens\n", f"scope: {scope}\n", 1)
+
+
+PERSONAL_ANALYSIS = _with_scope(CANNED_ANALYSIS, "personal")
+PERSONAL_DOCUMENT = _with_scope(CANNED_DOCUMENT, "personal")
+
+
+def _write_sidecar(workcall, key: str, scope: str) -> None:
+    import json
+    workcall.config.file_tags_path.write_text(
+        json.dumps({file_tags.analysis_id(key): {"scope": scope, "tags": [], "speakers": {}}}),
+        encoding="utf-8",
+    )
+
+
+def _all_files(workcall) -> list[Path]:
+    return [p for p in workcall.root.rglob("*") if p.is_file()]
+
+
+class TestPersonalQuarantineTranscript:
+    def test_model_personal_is_quarantined_with_no_derivatives(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS
+        src = workcall.add_transcript()
+        assert run_pipeline() == 0
+
+        # exactly one analysis, and only under Analyzed/_Personal/
+        assert workcall.analyzed_files() == []
+        (out,) = sorted((workcall.analyzed / "_Personal").iterdir())
+        assert ANALYZED_RE.match(out.name), out.name
+        assert out.read_text(encoding="utf-8") == with_identity(PERSONAL_ANALYSIS, SRC_NAME)
+
+        # no [SHAREABLE] anywhere in the tree, and the redactor is never invoked
+        assert [p for p in _all_files(workcall) if "[SHAREABLE]" in p.name] == []
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze"]
+
+        # no alerts, no signal candidates
+        assert workcall.brief_items() == []
+
+        # manifest still records it (dedup), with no shareable
+        entry = workcall.manifest()[SRC_NAME]
+        assert entry["output_filename"] == out.name
+        assert entry["shareable_filename"] is None
+
+        # raw source goes to _Processed/_Personal/<YYYY-MM>/, not the normal bucket
+        assert not src.exists()
+        assert (workcall.processed / "_Personal" / "2026-05" / SRC_NAME).exists()
+        assert not (workcall.processed / "2026-05").exists()
+
+        captured = capsys.readouterr()
+        aid = file_tags.analysis_id(SRC_NAME)
+        assert f"PERSONAL scope: quarantined personal item {aid} -> _Personal" in captured.out
+        assert "All done. 1 succeeded, 0 failed. Total cost: $0.01." in captured.out
+        assert "Weekly Design Sync" not in captured.out + captured.err
+
+    def test_second_run_is_a_noop(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS
+        workcall.add_transcript()
+        run_pipeline()
+        n_calls = len(stub_claude.calls)
+        workcall.add_transcript()  # same name re-dropped
+        assert run_pipeline() == 0
+        assert len(stub_claude.calls) == n_calls
+
+    def test_fuzzy_backstop_finds_the_file_under_personal(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS
+        workcall.add_transcript()
+        run_pipeline()
+        workcall.manifest_path.unlink()
+        src = workcall.add_transcript()
+        n_calls = len(stub_claude.calls)
+        from analyzer import filesystem as fs
+        assert fs.fuzzy_is_analyzed(src) is True
+        assert run_pipeline() == 0
+        assert len(stub_claude.calls) == n_calls
+        assert workcall.analyzed_files() == []
+
+    def test_personal_even_when_shareable_disabled(self, workcall, stub_claude, run_pipeline):
+        workcall.set_config(shareable_enabled=False)
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert workcall.analyzed_files() == []
+        assert len(list((workcall.analyzed / "_Personal").iterdir())) == 1
+
+    def test_manual_sidecar_personal_overrides_model_siemens(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = _with_scope(CANNED_ANALYSIS, "siemens")
+        _write_sidecar(workcall, SRC_NAME, "personal")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert workcall.analyzed_files() == []
+        assert len(list((workcall.analyzed / "_Personal").iterdir())) == 1
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze"]
+        assert workcall.brief_items() == []
+
+    def test_manual_sidecar_personal_applies_even_when_stamping_failed(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        stub_claude.texts["analyze"] = "## Summary\nThe model forgot the frontmatter entirely.\n"
+        _write_sidecar(workcall, SRC_NAME, "personal")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert workcall.analyzed_files() == []
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze"]
+        assert (workcall.processed / "_Personal" / "2026-05" / SRC_NAME).exists()
+
+    def test_manual_sidecar_siemens_overrides_model_personal(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS
+        _write_sidecar(workcall, SRC_NAME, "siemens")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert len(workcall.analyzed_files()) == 1
+        assert len(workcall.analyzed_files("[SHAREABLE]")) == 1
+        assert not (workcall.analyzed / "_Personal").exists()
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze", "redact", "signals"]
+
+    def test_model_siemens_with_sidecar_siemens_takes_the_normal_path(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        stub_claude.texts["analyze"] = _with_scope(CANNED_ANALYSIS, "siemens")
+        _write_sidecar(workcall, SRC_NAME, "siemens")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze", "redact", "signals"]
+        assert len(workcall.analyzed_files("[SHAREABLE]")) == 1
+        assert (workcall.processed / "2026-05" / SRC_NAME).exists()
+        assert not (workcall.processed / "_Personal").exists()
+
+    def test_unreadable_scope_value_defaults_to_siemens_normal_path(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        stub_claude.texts["analyze"] = _with_scope(CANNED_ANALYSIS, "bogus")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        # Filed normally as siemens, but a "default" scope is not affirmed: no shareable.
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze", "signals"]
+        assert len(workcall.analyzed_files()) == 1
+
+
+class TestOtherScopesFileNormally:
+    def test_other_client_files_normally_and_tags_signals(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = _with_scope(CANNED_ANALYSIS, "other-client")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze", "redact", "signals"]
+        assert len(workcall.analyzed_files()) == 1
+        assert len(workcall.analyzed_files("[SHAREABLE]")) == 1
+        assert (workcall.processed / "2026-05" / SRC_NAME).exists()
+        by_text = {i["text"]: i for i in workcall.brief_items()}
+        assert by_text["Send the revised estimate to the finance partner"]["program"] == "other-client"
+        assert "Brad to confirm the cutover plan ASAP" in by_text  # alerts unchanged
+
+    def test_internal_scope_tags_signals_internal(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = _with_scope(CANNED_ANALYSIS, "internal")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze", "redact", "signals"]
+        by_text = {i["text"]: i for i in workcall.brief_items()}
+        assert by_text["Send the revised estimate to the finance partner"]["program"] == "internal"
+
+    def test_internal_scope_on_an_admin_classified_file_still_skips_signals(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        text = _with_scope(CANNED_ANALYSIS, "internal").replace("workstream: SI RCA", "workstream: internal")
+        stub_claude.texts["analyze"] = text.replace("---\n\n## Summary", "title: Practice Team Tune-In\n---\n\n## Summary", 1)
+        workcall.add_transcript(name="2026-05-04T09-00-00 - Practice Team Tune-In.txt")
+        assert run_pipeline() == 0
+        assert "signals" not in stub_claude.kinds()
+        assert "redact" in stub_claude.kinds()
+
+    def test_siemens_scope_keeps_classifier_program_key(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = _with_scope(CANNED_ANALYSIS, "siemens")
+        workcall.add_transcript()
+        run_pipeline()
+        by_text = {i["text"]: i for i in workcall.brief_items()}
+        assert by_text["Send the revised estimate to the finance partner"]["program"] == "SI-RCA"
+
+
+class TestPersonalQuarantineDocument:
+    def test_personal_document_skips_reference_and_shareable(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        stub_claude.texts["document"] = PERSONAL_DOCUMENT
+        doc = workcall.add_doc()
+        assert run_pipeline() == 0
+        assert stub_claude.kinds() == ["document"]
+        assert not (workcall.analyzed / "[PROGRAM REFERENCE].md").exists()
+        assert workcall.analyzed_files() == []
+        (out,) = sorted((workcall.analyzed / "_Personal").iterdir())
+        assert out.read_text(encoding="utf-8") == with_identity(PERSONAL_DOCUMENT, doc.name)
+        assert [p for p in _all_files(workcall) if "[SHAREABLE]" in p.name] == []
+        assert workcall.manifest()[doc.name]["shareable_filename"] is None
+        assert not doc.exists()
+        assert (workcall.docs_processed / "_Personal" / "2026-05" / doc.name).exists()
+        assert not (workcall.docs_processed / "2026-05").exists()
+        captured = capsys.readouterr()
+        aid = file_tags.analysis_id(doc.name)
+        assert f"PERSONAL scope: quarantined personal item {aid} -> _Personal" in captured.out
+        assert "All done. 1 succeeded, 0 failed." in captured.out
+        assert "Roadmap Overview" not in captured.out + captured.err
+
+    def test_personal_document_second_run_is_a_noop(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["document"] = PERSONAL_DOCUMENT
+        workcall.add_doc()
+        run_pipeline()
+        n_calls = len(stub_claude.calls)
+        workcall.add_doc()
+        assert run_pipeline() == 0
+        assert len(stub_claude.calls) == n_calls
+
+    def test_manual_sidecar_personal_overrides_model_for_documents(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        doc = workcall.add_doc()
+        _write_sidecar(workcall, doc.name, "personal")
+        assert run_pipeline() == 0
+        assert stub_claude.kinds() == ["document"]
+        assert workcall.analyzed_files() == []
+
+    def test_other_client_document_still_files_normally(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["document"] = _with_scope(CANNED_DOCUMENT, "other-client")
+        workcall.add_doc()
+        assert run_pipeline() == 0
+        assert stub_claude.kinds() == ["document", "reference", "redact"]
+        assert len(workcall.analyzed_files("[SHAREABLE]")) == 1
+
+
+class TestPersonalNoteInPipeline:
+    def test_note_with_scope_header_is_quarantined_without_llm(self, workcall, stub_claude, run_pipeline):
+        note = workcall.notes / "Personal Notes.txt"
+        note.write_text(NOTE_TXT.replace("meeting_type: internal-sync\n", "meeting_type: internal-sync\nscope: personal\n"), encoding="utf-8")
+        assert run_pipeline() == 0
+        assert stub_claude.calls == []
+        assert workcall.analyzed_files() == []
+        (out,) = sorted((workcall.analyzed / "_Personal").iterdir())
+        assert out.name.endswith("Personal Notes - 2026-05-07 [ANALYZED].txt")
+        assert (workcall.notes_processed / "_Personal" / "2026-05" / "Personal Notes.txt").exists()
+        assert workcall.manifest()["Personal Notes.txt"]["output_filename"] == out.name
+        assert workcall.brief_items() == []
+
+
+class TestScopeConstantsAndMove:
+    def test_personal_dir_matches_file_tags(self):
+        from analyzer import filesystem as fs
+        assert fs.PERSONAL_DIR == file_tags._PERSONAL_DIR == "_Personal"
+
+    def test_move_to_processed_personal_uses_personal_bucket(self, tmp_path):
+        from datetime import date
+        from analyzer import filesystem as fs
+        src = tmp_path / "in" / "a.txt"
+        src.parent.mkdir()
+        src.write_text("x")
+        target = fs.move_to_processed(src, date(2026, 5, 4), processed_root=tmp_path / "p", personal=True)
+        assert target == tmp_path / "p" / "_Personal" / "2026-05" / "a.txt"
+        assert target.read_text() == "x" and not src.exists()
+
+    def test_move_to_processed_personal_never_overwrites(self, tmp_path):
+        from datetime import date
+        from analyzer import filesystem as fs
+        existing = tmp_path / "p" / "_Personal" / "2026-05" / "a.txt"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("original")
+        src = tmp_path / "a.txt"
+        src.write_text("new")
+        fs.move_to_processed(src, date(2026, 5, 4), processed_root=tmp_path / "p", personal=True)
+        assert existing.read_text() == "original"
+        assert not src.exists()
+
+    def test_move_to_processed_default_bucket_unchanged(self, tmp_path):
+        from datetime import date
+        from analyzer import filesystem as fs
+        src = tmp_path / "a.txt"
+        src.write_text("x")
+        target = fs.move_to_processed(src, date(2026, 5, 4), processed_root=tmp_path / "p")
+        assert target == tmp_path / "p" / "2026-05" / "a.txt"
+
+
+# ---------------------------------------------------------------------------
+# Fail closed when the sidecar can't be read (a lost manual `personal` tag
+# must never let an item through as siemens)
+# ---------------------------------------------------------------------------
+
+def _corrupt_sidecar(workcall) -> None:
+    workcall.config.file_tags_path.write_text("{not json", encoding="utf-8")
+
+
+class TestUnreadableSidecarFailsClosed:
+    def test_transcript_left_in_place_with_no_outputs(self, workcall, stub_claude, run_pipeline, capsys):
+        _corrupt_sidecar(workcall)
+        src = workcall.add_transcript()
+        assert run_pipeline() == 2
+        assert src.exists()
+        assert workcall.manifest() == {}
+        assert [p for p in _all_files(workcall) if "[ANALYZED]" in p.name or "[SHAREABLE]" in p.name] == []
+        assert "redact" not in stub_claude.kinds() and "signals" not in stub_claude.kinds()
+        assert workcall.brief_items() == []
+        assert "TagStoreUnreadable" in capsys.readouterr().err
+
+    def test_document_left_in_place_with_no_reference_update(self, workcall, stub_claude, run_pipeline):
+        _corrupt_sidecar(workcall)
+        doc = workcall.add_doc()
+        assert run_pipeline() == 2
+        assert doc.exists() and workcall.manifest() == {}
+        assert stub_claude.kinds() == ["document"]
+        assert not (workcall.analyzed / "[PROGRAM REFERENCE].md").exists()
+        assert [p for p in _all_files(workcall) if "[ANALYZED]" in p.name] == []
+
+    def test_note_left_in_place(self, workcall, stub_claude, run_pipeline):
+        _corrupt_sidecar(workcall)
+        note = workcall.notes / "Design Notes.txt"
+        note.write_text(NOTE_TXT, encoding="utf-8")
+        assert run_pipeline() == 2
+        assert note.exists() and workcall.manifest() == {}
+        assert [p for p in _all_files(workcall) if "[ANALYZED]" in p.name] == []
+
+    def test_retried_next_run_once_sidecar_is_fixed(self, workcall, stub_claude, run_pipeline):
+        _corrupt_sidecar(workcall)
+        workcall.add_transcript()
+        run_pipeline()
+        workcall.config.file_tags_path.write_text("{}", encoding="utf-8")
+        assert run_pipeline() == 0
+        assert SRC_NAME in workcall.manifest()
+
+
+class TestUnparseableFrontmatterKeepsPersonal:
+    def test_garbled_block_with_personal_scope_is_quarantined(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS.replace(
+            "workstream: SI RCA\n", "workstream: SI RCA\ntitle: Dr. Patel: results\n", 1
+        )
+        assert frontmatter.parse(stub_claude.texts["analyze"])[0] == {}  # really unparseable
+        src = workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert workcall.analyzed_files() == []
+        assert len(list((workcall.analyzed / "_Personal").iterdir())) == 1
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze"]
+        assert (workcall.processed / "_Personal" / "2026-05" / src.name).exists()
+
+
+class TestShareableRequiresAffirmedScope:
+    def test_transcript_with_no_scope_skips_shareable_with_notice(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        stub_claude.texts["analyze"] = CANNED_ANALYSIS.replace("scope: siemens\n", "")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert len(workcall.analyzed_files()) == 1
+        assert workcall.analyzed_files("[SHAREABLE]") == []
+        assert "redact" not in stub_claude.kinds()
+        assert workcall.manifest()[SRC_NAME]["shareable_filename"] is None
+        assert "shareable skipped: scope not affirmed" in capsys.readouterr().out
+
+    def test_transcript_with_unknown_scope_skips_shareable(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = CANNED_ANALYSIS.replace("scope: siemens", "scope: bogus")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert "redact" not in stub_claude.kinds()
+
+    def test_document_with_no_scope_skips_shareable(self, workcall, stub_claude, run_pipeline, capsys):
+        stub_claude.texts["document"] = CANNED_DOCUMENT.replace("scope: siemens\n", "")
+        workcall.add_doc()
+        assert run_pipeline() == 0
+        assert "redact" not in stub_claude.kinds()
+        assert workcall.analyzed_files("[SHAREABLE]") == []
+        assert "shareable skipped: scope not affirmed" in capsys.readouterr().out
+
+    def test_manual_sidecar_siemens_affirms_scope(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = CANNED_ANALYSIS.replace("scope: siemens\n", "")
+        _write_sidecar(workcall, SRC_NAME, "siemens")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert len(workcall.analyzed_files("[SHAREABLE]")) == 1
+
+    def test_rules_internal_affirms_scope(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = CANNED_ANALYSIS.replace(
+            "scope: siemens\n", "title: Practice Team Tune-In\n"
+        )
+        workcall.add_transcript(name="2026-05-04T09-00-00 - Practice Team Tune-In.txt")
+        assert run_pipeline() == 0
+        assert "redact" in stub_claude.kinds()
+
+
+class TestFuzzyPersonalSourceMove:
+    def _seed_personal(self, workcall, stub_claude, run_pipeline):
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS
+        workcall.add_transcript()
+        run_pipeline()
+        workcall.manifest_path.unlink()
+        (workcall.processed / "_Personal" / "2026-05" / SRC_NAME).unlink()
+
+    def test_redropped_personal_source_moves_to_personal_processed(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        self._seed_personal(workcall, stub_claude, run_pipeline)
+        src = workcall.add_transcript()
+        capsys.readouterr()
+        assert run_pipeline() == 0
+        assert not src.exists()
+        assert (workcall.processed / "_Personal" / "2026-05" / SRC_NAME).exists()
+        assert not (workcall.processed / "2026-05").exists()
+        assert "Weekly Design Sync" not in capsys.readouterr().out
+
+    def test_existing_target_is_not_overwritten(self, workcall, stub_claude, run_pipeline):
+        self._seed_personal(workcall, stub_claude, run_pipeline)
+        existing = workcall.processed / "_Personal" / "2026-05" / SRC_NAME
+        existing.write_text("original", encoding="utf-8")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert existing.read_text(encoding="utf-8") == "original"
+
+    def test_move_failure_does_not_crash_the_run(
+        self, workcall, stub_claude, run_pipeline, monkeypatch, capsys
+    ):
+        from analyzer import filesystem as fs
+        self._seed_personal(workcall, stub_claude, run_pipeline)
+        src = workcall.add_transcript()
+
+        def boom(*a, **k):
+            raise OSError("disk says no")
+
+        monkeypatch.setattr(fs, "move_to_processed", boom)
+        assert run_pipeline() == 0
+        assert src.exists()
+        assert "disk says no" in capsys.readouterr().err
+
+    def test_non_personal_fuzzy_match_leaves_source_alone(self, workcall, stub_claude, run_pipeline):
+        workcall.add_transcript()
+        run_pipeline()
+        workcall.manifest_path.unlink()
+        (workcall.processed / "2026-05" / SRC_NAME).unlink()
+        src = workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert src.exists()
+
+
+class TestPersonalTitlesNeverLogged:
+    def test_non_personal_transcript_still_logs_its_title(self, workcall, stub_claude, run_pipeline, capsys):
+        workcall.add_transcript()
+        run_pipeline()
+        out = capsys.readouterr().out
+        assert "[1/1] → STANDUP" in out
+        assert "done — filed as" in out and "Weekly Design Sync" in out
+
+    def test_non_personal_failure_names_the_source(self, workcall, stub_claude, run_pipeline, capsys):
+        stub_claude.fail["analyze"] = claude_cli.ClaudeCliError("boom")
+        workcall.add_transcript()
+        assert run_pipeline() == 2
+        err = capsys.readouterr().err
+        assert f"[1/1] source: {SRC_NAME}" in err
+        assert "[1/1] FAILED: ClaudeCliError: boom" in err
+
+    def test_personal_note_validation_error_has_no_title(self, workcall, stub_claude, run_pipeline, capsys):
+        src = workcall.notes / "Patel Followup.md"
+        src.write_text("Jun 01, 2026\nDr. Patel\n\nScope: personal\n\nbody\n", encoding="utf-8")
+        run_pipeline()
+        captured = capsys.readouterr()
+        assert "missing required body line" in captured.err
+        assert "Patel" not in captured.out + captured.err
+        assert src.exists()
+
+    def test_manual_personal_failure_line_has_no_title(self, workcall, stub_claude, run_pipeline, capsys):
+        stub_claude.fail["analyze"] = claude_cli.ClaudeCliError(f"boom on {SRC_NAME}")
+        _write_sidecar(workcall, SRC_NAME, "personal")
+        workcall.add_transcript()
+        assert run_pipeline() == 2
+        captured = capsys.readouterr()
+        assert f"personal item {file_tags.analysis_id(SRC_NAME)}" in captured.err
+        assert "Weekly Design Sync" not in captured.out + captured.err
+
+    def test_personal_note_logs_no_title(self, workcall, stub_claude, run_pipeline, capsys):
+        note = workcall.notes / "Medical Results.txt"
+        note.write_text(_with_scope(NOTE_TXT.replace("meeting_type: internal-sync\n",
+                                                     "meeting_type: internal-sync\nscope: siemens\n"),
+                                    "personal"), encoding="utf-8")
+        assert run_pipeline() == 0
+        captured = capsys.readouterr()
+        assert f"personal item {file_tags.analysis_id('Medical Results.txt')}" in captured.out
+        assert "Medical Results" not in captured.out + captured.err
+
+    def test_personal_gemini_note_logs_no_title(self, workcall, stub_claude, run_pipeline, capsys):
+        body = "Jun 01, 2026\nDr. Patel: results\n\nWorkstream: SI RCA\nMeeting Type: 1:1\nScope: personal\n\nbody\n"
+        src = workcall.notes / "Patel Followup.md"
+        src.write_text(body, encoding="utf-8")
+        assert notes_intake._file_summary_body(src, body) is not None
+        captured = capsys.readouterr()
+        assert "Patel" not in captured.out + captured.err
+
+
+# ---------------------------------------------------------------------------
+# Router second check: quarantine if EITHER the router OR the model says personal
+# ---------------------------------------------------------------------------
+
+class TestRouterPersonalCheck:
+    def test_router_personal_overrides_model_siemens(self, workcall, stub_claude, run_pipeline, capsys):
+        stub_claude.personal_reply = "PERSONAL"
+        src = workcall.add_transcript()
+        assert run_pipeline() == 0
+
+        assert workcall.analyzed_files() == []
+        (out,) = sorted((workcall.analyzed / "_Personal").iterdir())
+        assert ANALYZED_RE.match(out.name), out.name
+        text = out.read_text(encoding="utf-8")
+        assert frontmatter.parse(text)[0]["scope"] == "personal"
+        assert "scope: siemens" not in text
+        assert file_tags.scope_resolution(None, text=text, tags={}) == ("personal", "model")
+
+        assert [p for p in _all_files(workcall) if "[SHAREABLE]" in p.name] == []
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze"]
+        assert workcall.brief_items() == []
+        entry = workcall.manifest()[SRC_NAME]
+        assert entry["output_filename"] == out.name
+        assert entry["shareable_filename"] is None
+        assert not src.exists()
+        assert (workcall.processed / "_Personal" / "2026-05" / SRC_NAME).exists()
+
+        captured = capsys.readouterr()
+        aid = file_tags.analysis_id(SRC_NAME)
+        assert f"PERSONAL scope: quarantined personal item {aid} -> _Personal" in captured.out
+        assert "Weekly Design Sync" not in captured.out + captured.err
+
+    def test_router_personal_check_runs_before_analysis_on_classifier_model(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        workcall.add_transcript()
+        run_pipeline()
+        (call,) = stub_claude.calls_of("personal_check")
+        assert call.model == cfg_mod.CONFIG.classifier_model
+        assert "cutover plan" in call.prompt
+
+    def test_router_work_but_model_personal_is_quarantined(self, workcall, stub_claude, run_pipeline):
+        stub_claude.personal_reply = "WORK"
+        stub_claude.texts["analyze"] = PERSONAL_ANALYSIS
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert workcall.analyzed_files() == []
+        assert len(list((workcall.analyzed / "_Personal").iterdir())) == 1
+        assert stub_claude.kinds() == ["classify", "personal_check", "analyze"]
+        assert (workcall.processed / "_Personal" / "2026-05" / SRC_NAME).exists()
+
+    def test_both_work_is_the_normal_path(self, workcall, stub_claude, run_pipeline):
+        stub_claude.personal_reply = "WORK"
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        (out,) = workcall.analyzed_files()
+        assert out.read_text(encoding="utf-8") == with_identity(CANNED_ANALYSIS, SRC_NAME)
+        assert len(workcall.analyzed_files("[SHAREABLE]")) == 1
+        assert not (workcall.analyzed / "_Personal").exists()
+        assert (workcall.processed / "2026-05" / SRC_NAME).exists()
+
+    def test_router_check_failure_falls_back_to_model_scope(self, workcall, stub_claude, run_pipeline):
+        stub_claude.fail["personal_check"] = claude_cli.ClaudeCliError("boom")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert len(workcall.analyzed_files()) == 1
+        assert len(workcall.analyzed_files("[SHAREABLE]")) == 1
+
+    def test_router_personal_without_frontmatter_still_quarantines(
+        self, workcall, stub_claude, run_pipeline, capsys
+    ):
+        stub_claude.personal_reply = "PERSONAL"
+        stub_claude.texts["analyze"] = "## Summary\nThe model forgot the frontmatter entirely.\n"
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert workcall.analyzed_files() == []
+        assert len(list((workcall.analyzed / "_Personal").iterdir())) == 1
+        assert [p for p in _all_files(workcall) if "[SHAREABLE]" in p.name] == []
+        assert (workcall.processed / "_Personal" / "2026-05" / SRC_NAME).exists()
+        captured = capsys.readouterr()
+        assert "Weekly Design Sync" not in captured.out + captured.err
+
+    def test_manual_sidecar_siemens_still_wins_over_router_personal(
+        self, workcall, stub_claude, run_pipeline
+    ):
+        stub_claude.personal_reply = "PERSONAL"
+        _write_sidecar(workcall, SRC_NAME, "siemens")
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        assert len(workcall.analyzed_files()) == 1
+        assert not (workcall.analyzed / "_Personal").exists()
+
+    def test_router_personal_failure_withholds_title(self, workcall, stub_claude, run_pipeline, capsys):
+        stub_claude.personal_reply = "PERSONAL"
+        stub_claude.fail["analyze"] = claude_cli.ClaudeCliError("boom")
+        src = workcall.add_transcript()
+        assert run_pipeline() == 2
+        assert src.exists()
+        captured = capsys.readouterr()
+        assert "Weekly Design Sync" not in captured.out + captured.err

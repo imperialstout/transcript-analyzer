@@ -123,6 +123,38 @@ def classify(transcript_text: str, *, model: str | None = None) -> str:
     return _coerce(raw)
 
 
+_PERSONAL_SYSTEM = (
+    "You are a privacy screen. Read the transcript and decide whether it is "
+    "clearly non-work: family, medical, personal finance, or personal life. "
+    "Reply with ONLY the word PERSONAL if it is, otherwise ONLY the word WORK. "
+    "No punctuation, no explanation."
+)
+
+
+def looks_personal(transcript_text: str, *, model: str | None = None) -> bool:
+    """Cheap yes/no personal screen, separate from the profile taxonomy. Never raises."""
+    model = model or CONFIG.classifier_model
+    snippet = transcript_text[:_CLASSIFY_CHAR_BUDGET]
+    try:
+        data = claude_cli.run_claude_p(
+            f"Transcript:\n\n{snippet}",
+            model=model,
+            system=_PERSONAL_SYSTEM,
+            timeout=120,
+        )
+        raw = claude_cli.result_text(data)
+    except Exception as e:
+        # False is safe here: the analysis model's own `scope` label is still the
+        # primary check. Type only — the exception text can echo the transcript.
+        print(
+            f"  [router] personal check failed ({type(e).__name__}); "
+            f"relying on the analysis scope",
+            file=sys.stderr,
+        )
+        return False
+    return raw.strip().upper().startswith("PERSONAL")
+
+
 def _coerce(raw: str) -> str:
     """Map a model reply to a known category; FALLBACK on anything unexpected."""
     token = raw.strip().upper()

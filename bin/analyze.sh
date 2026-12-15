@@ -59,7 +59,10 @@ if [[ -n "$SUMMARY" ]]; then
             # have to open the log to find which file/why. Catches both the
             # notes pipeline (`  [notes] file.gdoc: reason`) and the transcript
             # pipeline (`  [1/1] FAILED: ExceptionType: message`).
+            # Quarantine notices (`PERSONAL scope: quarantined <title>`) also match
+            # `[notes] .+:` and carry a personal title — never let them reach a banner.
             FAIL_DETAILS=$(grep -E "^[[:space:]]*(\[notes\] .+:|\[[0-9]+/[0-9]+\] FAILED:)" "$LAST_RUN" \
+                | grep -v -e 'PERSONAL scope' -e 'quarantined' \
                 | sed -E -e 's/^[[:space:]]*\[notes\] //' -e 's/^[[:space:]]*\[[0-9]+\/[0-9]+\] //' \
                 | head -3)
             if [[ -n "$FAIL_DETAILS" ]]; then

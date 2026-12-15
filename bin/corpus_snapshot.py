@@ -28,7 +28,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analyzer import program_pulse, synthesize, timecard  # noqa: E402
+from analyzer import file_tags, program_pulse, synthesize, timecard  # noqa: E402
 from analyzer.config import CONFIG  # noqa: E402
 
 CACHE_DIR = Path("~/.cache/transcript-analyzer").expanduser()
@@ -46,6 +46,8 @@ FIELDS = (
     "in_daily",
     "in_weekly",
     "in_career",
+    "scope",
+    "scope_source",
 )
 
 
@@ -85,11 +87,17 @@ def build_snapshot(analyzed: Path) -> dict[str, dict]:
     """Classify every analysis file under ``analyzed``; key = path relative to it."""
     daily_cache: dict[date, set[Path]] = {}
     weekly_cache: dict[date, set[Path]] = {}
-    career = {p for p in synthesize._files_for_mode("career", analyzed)}
+    tags = file_tags.load()  # once per run, shared with every _files_for_mode call
+    modes = synthesize._MODE_SCOPES  # same scope filter run() applies per mode
+    career = set(synthesize._files_for_mode("career", analyzed, scopes=modes["career"], tags=tags))
 
     def daily_members(d: date) -> set[Path]:
         if d not in daily_cache:
-            daily_cache[d] = set(synthesize._files_for_mode("daily", analyzed, target_date=d))
+            daily_cache[d] = set(
+                synthesize._files_for_mode(
+                    "daily", analyzed, target_date=d, scopes=modes["daily"], tags=tags
+                )
+            )
         return daily_cache[d]
 
     def weekly_members(d: date) -> set[Path]:
@@ -97,7 +105,9 @@ def build_snapshot(analyzed: Path) -> dict[str, dict]:
         sunday = d + timedelta(days=6 - d.weekday())
         if sunday not in weekly_cache:
             weekly_cache[sunday] = set(
-                synthesize._files_for_mode("weekly", analyzed, target_date=sunday)
+                synthesize._files_for_mode(
+                    "weekly", analyzed, target_date=sunday, scopes=modes["weekly"], tags=tags
+                )
             )
         return weekly_cache[sunday]
 
@@ -106,6 +116,7 @@ def build_snapshot(analyzed: Path) -> dict[str, dict]:
         rel = f.relative_to(analyzed)
         parts = rel.parts
         md = synthesize._meeting_date(f)
+        scope, scope_source = file_tags.scope_resolution(f, tags=tags)
         records[unicodedata.normalize("NFC", rel.as_posix())] = {
             "archived": parts[0] == "_Archive",
             "personal": parts[0] == "_Personal",
@@ -118,6 +129,8 @@ def build_snapshot(analyzed: Path) -> dict[str, dict]:
             "in_daily": bool(md) and f in daily_members(md),
             "in_weekly": bool(md) and f in weekly_members(md),
             "in_career": f in career,
+            "scope": scope,
+            "scope_source": scope_source,
         }
     return records
 
@@ -151,15 +164,24 @@ def diff_snapshots(old: dict[str, dict], new: dict[str, dict]) -> dict:
     added = sorted(set(new) - set(old))
     removed = sorted(set(old) - set(new))
     changed: dict[str, dict[str, tuple]] = {}
+    # A field the baseline never recorded (older snapshot format) is a schema
+    # change, not a per-file reclassification; count it instead of listing every file.
+    fields_added: Counter = Counter()
     for key in sorted(set(old) & set(new)):
-        deltas = {
-            f: (old[key].get(f), new[key].get(f))
-            for f in FIELDS
-            if old[key].get(f) != new[key].get(f)
-        }
+        deltas = {}
+        for f in FIELDS:
+            if f not in old[key] and f in new[key]:
+                fields_added[f] += 1
+            elif old[key].get(f) != new[key].get(f):
+                deltas[f] = (old[key].get(f), new[key].get(f))
         if deltas:
             changed[key] = deltas
-    return {"added": added, "removed": removed, "changed": changed}
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "fields_added": {f: fields_added[f] for f in FIELDS if f in fields_added},
+    }
 
 
 def format_diff(d: dict) -> str:
@@ -178,6 +200,8 @@ def format_diff(d: dict) -> str:
             lines.append(f"  ~ {key}")
             for f, (a, b) in deltas.items():
                 lines.append(f"      {f}: {a!r} -> {b!r}")
+    for f, n in d.get("fields_added", {}).items():
+        lines.append(f"{f}: field added to {n} records")
     lines.append(
         f"{len(d['changed'])} changed / {len(d['added'])} added / {len(d['removed'])} removed"
     )

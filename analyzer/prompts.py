@@ -117,6 +117,7 @@ Required fields:
 - `participants`: list of full names. If a mistranscribed name is unclear, resolve to the most likely full name using the Program Context Brief and People Rolodex.
 - `workstream`: a workstream name from your Program Context Brief (e.g. the project area or team this meeting belongs to). Use `cross-stream`, `internal`, or `unclassified` if none fits.
 - `meeting_type`: one of `client-steerco`, `client-working-session`, `internal-sync`, `1-on-1`, `escalation`, `design-review`, `discovery`, `architecture`, `planning`, `retrospective`, `interview`, `other`.
+- `scope`: one of `siemens` (any work on the Siemens/SherpaX program, including Salesforce-internal syncs about it), `internal` (Salesforce work not tied to Siemens: practice team, training, career, manager 1:1s), `other-client` (work for a different customer), `personal` (clearly non-work: family, medical, personal finance). If unsure between the three work scopes, use `siemens`. If the meeting could be personal (family, medical, personal finance, or anything else clearly non-work), use `personal`: personal items are quarantined, not lost, so a false positive is cheap. A work meeting with a colleague is never `personal` merely because it is informal.
 
 Optional fields, include when applicable:
 
@@ -132,6 +133,7 @@ meeting_date: 2026-04-23
 participants: [Alice Smith, Bob Jones, Carol Wu]
 workstream: Platform Delivery
 meeting_type: escalation
+scope: siemens
 tags: [escalation, governance, deadline-risk]
 decisions_count: 3
 risks_surfaced: 2

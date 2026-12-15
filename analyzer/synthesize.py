@@ -39,6 +39,7 @@ from pathlib import Path
 
 from . import brief_state
 from . import claude_cli
+from . import file_tags
 from . import manifest as manifest_mod
 from . import prompts as prompts_mod
 from .config import CONFIG, model_for
@@ -117,7 +118,8 @@ def _load_synthesis_prompts() -> dict[str, str]:
 # when filing couldn't parse an underscore date). Fallback chain:
 #   1. frontmatter `meeting_date:`            (authoritative)
 #   2. trailing filename token `… - DATE [TAG]` (what build_output_filename writes)
-#   3. first date token anywhere               (last resort)
+#   3. first date token after the leading run-stamp (last resort; None if the
+#      run-stamp is the only date — it is processing time, never a meeting day)
 _FRONTMATTER_DATE = re.compile(r"^meeting_date:\s*(\d{4}-\d{2}-\d{2})\s*$", re.MULTILINE)
 _TRAILING_MEETING_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})\s*\[[A-Z][A-Z ]*\]")
 
@@ -144,7 +146,7 @@ def _date_from_filename(name: str) -> date | None:
     m = _TRAILING_MEETING_DATE.search(name)
     token = m.group(1) if m else None
     if token is None:
-        m = _DATE_TOKEN.search(name)
+        m = _DATE_TOKEN.search(_LEADING_ISO.sub("", name, count=1))
         token = m.group(0) if m else None
     if token:
         try:
@@ -176,12 +178,23 @@ def _filed_timestamp(name: str) -> datetime | None:
     return None
 
 
+# Which scopes each mode bundles. Personal is in none of them (and is also
+# excluded unconditionally inside _files_for_mode).
+_MODE_SCOPES = {
+    "daily": frozenset({"siemens"}),
+    "weekly": frozenset({"siemens"}),
+    "career": frozenset({"siemens", "internal", "other-client"}),
+}
+
+
 def _files_for_mode(
     mode: str,
     analyzed_path: Path,
     week: str = "current",
     target_date: date | None = None,
     root_only: bool = False,
+    scopes: frozenset[str] | None = None,
+    tags: dict | None = None,
 ) -> list[Path]:
     """Return the [ANALYZED] files to bundle for this mode.
 
@@ -196,6 +209,15 @@ def _files_for_mode(
     folders. daily/weekly archive their inputs, so the root holds exactly the
     *un-synthesized* backlog — this is what catch-up iterates so a re-run doesn't
     re-pull already-archived same-date files.
+
+    ``scopes`` keeps only files whose resolved scope is in the set. ``None`` means
+    no scope filter (timecard needs internal files), but a ``personal`` file is
+    never returned either way.
+
+    ``tags`` is an already-loaded ``file_tags.load()`` dict; callers that invoke this
+    repeatedly (the corpus snapshot) pass it to avoid re-reading the sidecar per call.
+    ``None`` loads it once for this call, strictly: raises
+    ``file_tags.TagStoreUnreadable`` rather than lose a manual ``personal`` tag.
     """
     anchor = target_date or date.today()
     if mode == "career":
@@ -226,6 +248,13 @@ def _files_for_mode(
             if (archive_root / m).is_dir()
         ]
 
+    if tags is None:
+        tags = file_tags.load_strict()  # once per call; scope_of reuses it for every file
+
+    def _in_scope(f: Path) -> bool:
+        scope = file_tags.scope_of(f, tags=tags)
+        return scope != "personal" and (scopes is None or scope in scopes)
+
     found = []
     for scan_dir in scan_dirs:
         for f in sorted(scan_dir.iterdir()):
@@ -234,13 +263,21 @@ def _files_for_mode(
             name = f.name
             if "[ANALYZED]" not in name:
                 continue
-            if target_dates is None:
-                found.append(f)
-                continue
-            d = _meeting_date(f)
-            if d and d in target_dates:
+            if target_dates is not None:
+                d = _meeting_date(f)
+                if not (d and d in target_dates):
+                    continue
+            if _in_scope(f):
                 found.append(f)
     return found
+
+
+def _print_tag_store_abort(err: Exception) -> None:
+    print(
+        f"ERROR: {err} — aborting synthesis: scope (incl. manual personal tags) "
+        f"can't be resolved safely. Fix or restore the sidecar and re-run.",
+        file=sys.stderr,
+    )
 
 
 def _most_recent_synthesis(analyzed_path: Path, tag: str) -> Path | None:
@@ -631,7 +668,14 @@ def run(
         print("\n".join(lines), file=sys.stderr)
         return 1
 
-    files = _files_for_mode(mode, analyzed_path, week=week, target_date=target_date, root_only=root_only)
+    try:
+        files = _files_for_mode(
+            mode, analyzed_path, week=week, target_date=target_date, root_only=root_only,
+            scopes=_MODE_SCOPES[mode],
+        )
+    except file_tags.TagStoreUnreadable as e:
+        _print_tag_store_abort(e)
+        return 1
     if not files:
         if target_date and mode in ("daily", "weekly"):
             label = f"{target_date.isoformat()}" + (" (its ISO week)" if mode == "weekly" else "")
@@ -837,7 +881,11 @@ def run_catch_up(since: date | None = None) -> int:
         return 1
 
     # Backlog = un-archived analyses in the root, bucketed by meeting date.
-    backlog = _files_for_mode("career", analyzed_path, root_only=True)
+    try:
+        backlog = _files_for_mode("career", analyzed_path, root_only=True, scopes=_MODE_SCOPES["daily"])
+    except file_tags.TagStoreUnreadable as e:
+        _print_tag_store_abort(e)
+        return 1
     by_day: dict[date, int] = {}
     for f in backlog:
         d = _meeting_date(f)

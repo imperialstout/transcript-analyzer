@@ -13,9 +13,11 @@ the sidecar is hand-editable and must never be silently clobbered.
 import copy
 import hashlib
 import json
+import re
 import sys
 import unicodedata
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .config import CONFIG
 from .filesystem import write_text
@@ -31,11 +33,22 @@ def analysis_id(manifest_key: str) -> str:
     return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:12]
 
 
+class TagStoreUnreadable(RuntimeError):
+    """The sidecar exists (or may exist) but could not be read or parsed."""
+
+
 def _read() -> tuple[dict, str | None]:
     """Return (data, error). A missing file is ({}, None); unreadable is ({}, reason)."""
     path = CONFIG.file_tags_path
-    if not path.exists():
+    # Not Path.exists(): it maps some stat errors to "missing". Only a genuine
+    # ENOENT means "no store"; anything else (EDEADLK from Drive's File
+    # Provider, EACCES, a directory in the way) is an unreadable store.
+    try:
+        path.stat()
+    except FileNotFoundError:
         return {}, None
+    except (OSError, ValueError) as e:
+        return {}, f"{type(e).__name__}: {e}"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -46,9 +59,22 @@ def _read() -> tuple[dict, str | None]:
 
 
 def load() -> dict:
+    """Lenient: an unreadable store is treated as empty. For display callers only."""
     data, err = _read()
     if err:
         print(f"WARNING: ignoring file-tags store {CONFIG.file_tags_path}: {err}", file=sys.stderr)
+    return data
+
+
+def load_strict() -> dict:
+    """Like ``load`` but raises TagStoreUnreadable instead of returning {} on error.
+
+    Scope gates use this: treating an unreadable store as empty would silently
+    drop a manual ``personal`` tag and let the item through.
+    """
+    data, err = _read()
+    if err:
+        raise TagStoreUnreadable(f"file-tags store {CONFIG.file_tags_path} unreadable: {err}")
     return data
 
 
@@ -114,3 +140,191 @@ def set(aid: str, **fields) -> dict:  # noqa: A001 - public API name per the sto
         json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
     )
     return copy.deepcopy(record)
+
+
+# --- scope resolution ----------------------------------------------------------
+
+_HEAD_CHARS = 16384  # frontmatter opens within 10 lines and closes within 80
+_PERSONAL_DIR = "_Personal"
+
+
+def _as_str(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def rules_scope(meta: dict, path=None) -> str | None:
+    """Return "internal" when deterministic rules say so, else None (never another value).
+
+    Internal means: a manual ``_admin`` program override, an admin-title keyword,
+    or a practice-team title / practice-team 1:1. ``workstream: internal`` on its
+    own is NOT enough (the model uses it for real program syncs), and neither is a
+    practice-team participant in a non-1:1 meeting. A workstream in ``_ADMIN_WS``
+    therefore only matters when a title/1:1 rule already holds, which makes it
+    redundant with those rules; it is deliberately not a separate trigger.
+    """
+    # Lazy: identity imports file_tags, and these modules pull in the pipeline.
+    from . import program_pulse, synthesize
+
+    meta = meta if isinstance(meta, dict) else {}
+    p = Path(path) if path is not None and str(path) != "" else None
+    name = p.name if p is not None else ""
+
+    if name and program_pulse._load_overrides().get(name) == program_pulse._ADMIN_PROGRAM:
+        return "internal"
+
+    title = _as_str(meta.get("title"))
+    if not title and name:
+        title = program_pulse._TITLE_STRIP.sub("", p.stem).strip()
+    if program_pulse._ADMIN_TITLE_KW.search(title):
+        return "internal"
+
+    # Same predicate as synthesize._is_practice_one_on_one, over parsed meta:
+    # practice-team name in the title/filename, or a 1:1 whose participants include them.
+    if synthesize._TAYO_RE.search(name) or synthesize._TAYO_RE.search(title):
+        return "internal"
+    meeting_type = meta.get("meeting_type")
+    if meeting_type == 61:  # YAML 1.1 reads an unquoted `1:1` as base-60 int 61
+        meeting_type = "1:1"
+    participants = meta.get("participants")
+    if isinstance(participants, (list, tuple)):
+        participants = ", ".join(str(x) for x in participants)
+    if (
+        _as_str(meeting_type).lower() in synthesize._ONE_ON_ONE_TYPES
+        and isinstance(participants, str)
+        and synthesize._TAYO_RE.search(participants)
+    ):
+        return "internal"
+    return None
+
+
+def _read_head(path) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            return fh.read(_HEAD_CHARS)
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+_SCOPE_LINE = re.compile(r"""^\s*scope:\s*['"]?([\w-]+)""", re.IGNORECASE | re.MULTILINE)
+_NO_BLOCK_HEAD_LINES = 40
+
+
+def _salvage_scope(text: str) -> str | None:
+    """Regex-read `scope:` when the frontmatter block didn't parse (or is absent).
+
+    Scans the block when one exists (YAML-hostile titles break the parse but
+    not the scope line), else the first ~40 lines. Any `personal` token wins so
+    a garbled block fails closed.
+    """
+    from . import frontmatter
+
+    lines = text.splitlines(keepends=True)
+    block = frontmatter.find_block(text)
+    if block is not None:
+        region = "".join(lines[block[0] + 1 : block[1]])
+    else:
+        region = "".join(lines[:_NO_BLOCK_HEAD_LINES])
+    found = [t.lower() for t in _SCOPE_LINE.findall(region)]
+    if "personal" in found:
+        return "personal"
+    return next((t for t in found if t in SCOPES), None)
+
+
+def manual_scope(record) -> str | None:
+    """A sidecar record's scope, normalized (the file is hand-editable); unknown -> None."""
+    scope = record.get("scope") if isinstance(record, dict) else None
+    if isinstance(scope, str):
+        scope = scope.strip().lower()
+        if scope in SCOPES:
+            return scope
+    return None
+
+
+_manifest_index_cache: tuple[tuple, dict] | None = None
+
+
+def load_manifest_index() -> dict:
+    """Map analyzed output filename (NFC) -> manifest key. Never raises.
+
+    Lets a file whose frontmatter was never stamped (no analysis_id/source_file)
+    still be matched to its sidecar record. Cached on the manifest's
+    (path, mtime, size) so per-file callers don't re-parse a large manifest.
+    """
+    global _manifest_index_cache
+    from . import manifest
+
+    path = manifest.CONFIG.manifest_path
+    try:
+        st = path.stat()
+    except (OSError, ValueError):
+        return {}
+    stamp = (str(path), st.st_mtime_ns, st.st_size)
+    if _manifest_index_cache is not None and _manifest_index_cache[0] == stamp:
+        return _manifest_index_cache[1]
+    try:
+        data = manifest.load()
+    except (OSError, ValueError):
+        return {}
+    index = {}
+    if isinstance(data, dict):
+        for key, entry in data.items():
+            out = entry.get("output_filename") if isinstance(entry, dict) else None
+            if isinstance(out, str) and out:
+                index[unicodedata.normalize("NFC", out)] = key
+    _manifest_index_cache = (stamp, index)
+    return index
+
+
+def scope_resolution(
+    path,
+    *,
+    text: str | None = None,
+    tags: dict | None = None,
+    manifest_index: dict | None = None,
+) -> tuple[str, str]:
+    """Return (scope, source); source is path|manual|model|rules|default. Never raises.
+
+    First match wins: a ``_Personal`` path part, a manual sidecar scope, the
+    model's frontmatter ``scope``, deterministic rules, then "siemens".
+    ``manifest_index`` (from ``load_manifest_index()``) is only consulted for files
+    with no identity stamp; ``None`` loads it lazily.
+    """
+    from . import frontmatter
+
+    p = Path(path) if path is not None and str(path) != "" else None
+    if p is not None and _PERSONAL_DIR in p.parts:
+        return "personal", "path"
+
+    if text is None:
+        text = _read_head(p) if p is not None else ""
+    meta = frontmatter.parse(text)[0]
+
+    aid = _as_str(meta.get("analysis_id"))
+    if not aid:
+        src = _as_str(meta.get("source_file"))
+        aid = analysis_id(src) if src else ""
+    if not aid and p is not None:
+        index = load_manifest_index() if manifest_index is None else manifest_index
+        key = index.get(unicodedata.normalize("NFC", p.name))
+        aid = analysis_id(key) if isinstance(key, str) and key else ""
+    if aid:
+        manual = manual_scope((load() if tags is None else tags).get(aid))
+        if manual is not None:
+            return manual, "manual"
+
+    model = _as_str(meta.get("scope")).lower()
+    if model in SCOPES:
+        return model, "model"
+    if not meta:
+        salvaged = _salvage_scope(text)
+        if salvaged is not None:
+            return salvaged, "model"
+
+    rules = rules_scope(meta, p)
+    if rules is not None:
+        return rules, "rules"
+    return "siemens", "default"
+
+
+def scope_of(path, *, text: str | None = None, tags: dict | None = None) -> str:
+    return scope_resolution(path, text=text, tags=tags)[0]

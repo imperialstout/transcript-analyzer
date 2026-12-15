@@ -268,3 +268,148 @@ def test_month_crossing_range_with_both_years_in_filename_resolves_to_end_date()
 )
 def test_day_first_month_crossing_range_in_filename_parses():
     assert ni._date_from_filename("Weekly Summary – 30 May – 2 Jun 2026") == date(2026, 6, 2)
+
+
+# ---- scope: personal notes are quarantined (no LLM, no shareable/alerts/signals) ----
+
+
+@pytest.fixture
+def scope_env(filing_env, tmp_path, monkeypatch):
+    from analyzer import file_tags
+    monkeypatch.setattr(
+        file_tags, "CONFIG",
+        dataclasses.replace(file_tags.CONFIG, file_tags_path=tmp_path / "file-tags.json"),
+    )
+    return filing_env
+
+
+def _personal_files(cfg):
+    folder = cfg.analyzed_path / "_Personal"
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+def _root_files(cfg):
+    return sorted(p.name for p in cfg.analyzed_path.iterdir() if p.is_file())
+
+
+def _file_files(cfg, stem: str, body: str):
+    entry, _ = _file(cfg, stem, body)
+    return entry, _root_files(cfg)
+
+
+def test_scope_header_line_personal_is_quarantined(scope_env):
+    entry, root = _file_files(scope_env, "Family Plans", f"Jun 01, 2026\n{_META}Scope: personal\n\nbody")
+    assert entry is not None and root == []
+    (name,) = _personal_files(scope_env)
+    assert name.endswith("Family Plans - 2026-06-01 [ANALYZED].txt")
+    text = (scope_env.analyzed_path / "_Personal" / name).read_text()
+    assert "scope: personal" in text.split("---")[1]
+    assert (scope_env.notes_processed_path / "_Personal" / "2026-06" / "Family Plans.md").exists()
+    assert not (scope_env.notes_processed_path / "2026-06").exists()
+    assert manifest.load()["Family Plans.md"]["output_filename"] == name
+
+
+def test_scope_header_other_client_files_normally(scope_env):
+    entry, root = _file_files(scope_env, "Acme Sync", f"Jun 01, 2026\n{_META}Scope: other-client\n\nbody")
+    assert entry is not None and len(root) == 1
+    assert "scope: other-client" in (scope_env.analyzed_path / root[0]).read_text().split("---")[1]
+    assert (scope_env.notes_processed_path / "2026-06" / "Acme Sync.md").exists()
+
+
+def test_invalid_scope_header_is_ignored_and_files_normally(scope_env):
+    entry, root = _file_files(scope_env, "Weekly Sync", f"Jun 01, 2026\n{_META}Scope: banana\n\nbody")
+    assert entry is not None and len(root) == 1
+    assert "scope:" not in (scope_env.analyzed_path / root[0]).read_text().split("---")[1]
+    assert _personal_files(scope_env) == []
+
+
+def test_scope_prose_in_body_is_not_a_valid_scope(scope_env):
+    entry, root = _file_files(scope_env, "Weekly Sync", f"Jun 01, 2026\n{_META}\nScope: personal finance tooling\n")
+    assert entry is not None and len(root) == 1
+    assert _personal_files(scope_env) == []
+
+
+def test_manual_sidecar_personal_overrides_note_without_scope(scope_env):
+    import json
+    from analyzer import file_tags
+    file_tags.CONFIG.file_tags_path.write_text(
+        json.dumps({file_tags.analysis_id("Weekly Sync.md"): {"scope": "personal"}}), encoding="utf-8"
+    )
+    entry, root = _file_files(scope_env, "Weekly Sync", f"Jun 01, 2026\n{_META}\nbody")
+    assert entry is not None and root == []
+    assert len(_personal_files(scope_env)) == 1
+
+
+def test_manual_sidecar_siemens_overrides_note_scope_personal(scope_env):
+    import json
+    from analyzer import file_tags
+    file_tags.CONFIG.file_tags_path.write_text(
+        json.dumps({file_tags.analysis_id("Weekly Sync.md"): {"scope": "siemens"}}), encoding="utf-8"
+    )
+    entry, root = _file_files(scope_env, "Weekly Sync", f"Jun 01, 2026\n{_META}Scope: personal\n\nbody")
+    assert entry is not None and len(root) == 1
+    assert _personal_files(scope_env) == []
+
+
+_TXT_NOTE = "---\nmeeting_date: 2026-06-02\nworkstream: SI RCA\nmeeting_type: internal-sync\n{extra}---\n\nbody\n"
+
+
+def _txt(cfg, name: str, extra: str):
+    src = cfg.notes_path / name
+    src.write_text(_TXT_NOTE.format(extra=extra), encoding="utf-8")
+    return ni._process_txt(src)
+
+
+def test_txt_frontmatter_scope_personal_is_quarantined(scope_env):
+    assert _txt(scope_env, "Medical.txt", "scope: personal\n") is not None
+    assert _root_files(scope_env) == []
+    assert len(_personal_files(scope_env)) == 1
+    assert (scope_env.notes_processed_path / "_Personal" / "2026-06" / "Medical.txt").exists()
+
+
+def test_txt_frontmatter_invalid_scope_is_ignored_with_warning(scope_env, capsys):
+    assert _txt(scope_env, "Odd.txt", "scope: banana\n") is not None
+    assert len(_root_files(scope_env)) == 1 and _personal_files(scope_env) == []
+    assert "ignoring invalid scope" in capsys.readouterr().err
+
+
+def test_txt_without_scope_is_unchanged(scope_env):
+    assert _txt(scope_env, "Plain.txt", "") is not None
+    assert len(_root_files(scope_env)) == 1 and _personal_files(scope_env) == []
+    assert (scope_env.notes_processed_path / "2026-06" / "Plain.txt").exists()
+
+
+# ---- generated frontmatter always parses (YAML-hostile titles/values) ----
+
+
+@pytest.mark.parametrize("title", [
+    "Dr. Patel: results",
+    "[Personal] call",
+    "#1 priority & next steps",
+    "- leading dash",
+    "Notes: 'quoted' \"both\"",
+    "yes",
+])
+def test_generated_frontmatter_parses_for_hostile_titles(scope_env, title):
+    from analyzer import frontmatter
+    body = f"Jun 01, 2026\n{title}\n\n{_META}Scope: personal\n\nbody"
+    entry, _ = _file(scope_env, "Hostile", body)
+    assert entry is not None
+    (name,) = _personal_files(scope_env)
+    meta, _ = frontmatter.parse((scope_env.analyzed_path / "_Personal" / name).read_text())
+    assert meta["title"] == title
+    assert meta["scope"] == "personal"
+    assert str(meta["meeting_date"]) == "2026-06-01"
+    assert meta["workstream"] == "Siemens All Projects"
+    assert meta["source"] == "gemini-summary"
+
+
+def test_hostile_meeting_type_value_still_parses(scope_env):
+    from analyzer import frontmatter
+    body = "Jun 01, 2026\nSync\n\nWorkstream: SI: RCA [core]\nMeeting Type: 1:1\nScope: other-client\n\nbody"
+    entry, root = _file(scope_env, "Sync", body)
+    assert entry is not None and len(root) == 1
+    meta, _ = frontmatter.parse((scope_env.analyzed_path / root[0]).read_text())
+    assert meta["workstream"] == "SI: RCA [core]"
+    assert meta["meeting_type"] == "1:1"
+    assert meta["scope"] == "other-client"

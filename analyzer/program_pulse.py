@@ -33,7 +33,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
-from . import claude_cli
+from . import claude_cli, file_tags
 from .config import CONFIG
 
 # ---------------------------------------------------------------------------
@@ -402,6 +402,36 @@ def _files_newer_than(analyzed_path: Path, watermark: Optional[str]) -> list[Pat
 
 
 # ---------------------------------------------------------------------------
+# Scope filter
+# ---------------------------------------------------------------------------
+
+def _siemens_scoped(files: list[Path]) -> tuple[list[Path], int]:
+    """Drop files whose scope is not "siemens"; return (kept, skipped_count).
+
+    STATUS.md files live in the Siemens governance repo, so other-client, internal
+    and personal analyses must never reach a program bucket. The sidecar is read
+    once per call, not once per file, and strictly: raises
+    ``file_tags.TagStoreUnreadable`` rather than lose a manual tag.
+    """
+    tags = file_tags.load_strict()
+    kept = [f for f in files if file_tags.scope_of(f, tags=tags) == "siemens"]
+    return kept, len(files) - len(kept)
+
+
+def _print_tag_store_abort(err: Exception) -> None:
+    print(
+        f"ERROR: {err} — aborting program pulse: scope (incl. manual tags) "
+        f"can't be resolved safely. Fix or restore the sidecar and re-run.",
+        file=sys.stderr,
+    )
+
+
+def _print_scope_skipped(n: int) -> None:
+    if n:
+        print(f"Scope-skipped (non-siemens) files: {n}")
+
+
+# ---------------------------------------------------------------------------
 # Claude call for signal summary
 # ---------------------------------------------------------------------------
 
@@ -535,6 +565,12 @@ def run_program_backfill(
     # Scan all ANALYZED files with no watermark filter
     all_files = _files_newer_than(analyzed_path, watermark=None)
     print(f"Total [ANALYZED] files in Analyzed/ (including _Archive): {len(all_files)}")
+    try:
+        all_files, scope_skipped = _siemens_scoped(all_files)
+    except file_tags.TagStoreUnreadable as e:
+        _print_tag_store_abort(e)
+        return 1
+    _print_scope_skipped(scope_skipped)
 
     # Bucket all files by program
     buckets: dict[str, list[Path]] = {prog: [] for prog in PROGRAMS}
@@ -657,6 +693,12 @@ def run_program_pulse(
     # We scan once globally and bucket by program
     all_candidates = _files_newer_than(analyzed_path, watermark=None)
     print(f"Total [ANALYZED] files in Analyzed/ (including _Archive): {len(all_candidates)}")
+    try:
+        all_candidates, scope_skipped = _siemens_scoped(all_candidates)
+    except file_tags.TagStoreUnreadable as e:
+        _print_tag_store_abort(e)
+        return 1
+    _print_scope_skipped(scope_skipped)
 
     # Bucket by program
     buckets: dict[str, list[Path]] = {prog: [] for prog in PROGRAMS}

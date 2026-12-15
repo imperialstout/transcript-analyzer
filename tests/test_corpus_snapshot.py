@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from analyzer import program_pulse, timecard
+from analyzer import file_tags, program_pulse, timecard
 
 _spec = importlib.util.spec_from_file_location(
     "corpus_snapshot", Path(__file__).resolve().parent.parent / "bin" / "corpus_snapshot.py"
@@ -31,6 +31,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "CACHE_DIR", cache)
     monkeypatch.setattr(cs, "CONFIG", SimpleNamespace(analyzed_path=analyzed))
     monkeypatch.setattr(program_pulse, "_OVERRIDES_PATH", tmp_path / "no-overrides.json")
+    monkeypatch.setattr(file_tags, "CONFIG", SimpleNamespace(file_tags_path=tmp_path / "no-tags.json"))
 
     _write(analyzed / "2026-12-07T09-00-00 - Weekly Sync - 2026-12-07 [ANALYZED].txt", "SI RCA", "2026-12-07")
     _write(analyzed / "2026-12-08T09-00-00 - Neeraj Review - 2026-12-08 [ANALYZED].txt", "DI-SW CPQ", "2026-12-08")
@@ -108,3 +109,91 @@ def test_empty_corpus_message(env, capsys):
     assert cs.main(["--label", "empty"]) == 0
     captured = capsys.readouterr()
     assert "empty corpus" in captured.err
+
+
+def test_records_carry_scope_and_scope_source(env):
+    records = cs.build_snapshot(env.analyzed)
+    assert {r["scope"] for r in records.values() if not r["personal"]} == {"siemens"}
+    assert {r["scope_source"] for r in records.values() if not r["personal"]} == {"default"}
+
+    personal = next(r for r in records.values() if r["personal"])
+    assert (personal["scope"], personal["scope_source"]) == ("personal", "path")
+
+
+def test_frontmatter_scope_other_client_is_recorded(env):
+    f = env.analyzed / "2026-12-11T09-00-00 - Acme Kickoff - 2026-12-11 [ANALYZED].txt"
+    f.write_text(
+        "---\nmeeting_date: 2026-12-11\nworkstream: SI RCA\nscope: other-client\n---\nbody\n",
+        encoding="utf-8",
+    )
+    records = cs.build_snapshot(env.analyzed)
+    rec = records[f.name]
+    assert (rec["scope"], rec["scope_source"]) == ("other-client", "model")
+    assert rec["personal"] is False
+    assert rec["program"] == program_pulse.classify_program(f)
+
+
+def test_tags_sidecar_loaded_once_per_snapshot(env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(file_tags, "load", lambda: calls.append(1) or {})
+    cs.build_snapshot(env.analyzed)
+    assert len(calls) == 1
+
+
+def test_diff_against_old_snapshot_without_scope_is_aggregate(env, capsys):
+    cs.main(["--label", "old"])
+    path = env.cache / "corpus-snapshot-old.json"
+    doc = json.loads(path.read_text())
+    for rec in doc["files"].values():
+        rec.pop("scope", None)
+        rec.pop("scope_source", None)
+    path.write_text(json.dumps(doc))
+    capsys.readouterr()
+
+    assert cs.main(["--diff", "old"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert "scope: field added to 4 records" in lines
+    assert "scope_source: field added to 4 records" in lines
+    assert not any(l.startswith("  ~") for l in lines)
+    assert lines[-1] == "0 changed / 0 added / 0 removed"
+
+
+def test_diff_still_reports_real_scope_change(env, capsys):
+    cs.main(["--label", "base"])
+    f = next(env.analyzed.glob("*Weekly Sync*[[]ANALYZED[]].txt"))
+    f.write_text(
+        "---\nmeeting_date: 2026-12-07\nworkstream: SI RCA\nscope: internal\n---\nbody\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert cs.main(["--diff", "base"]) == 0
+    out = capsys.readouterr().out
+    assert "scope: 'siemens' -> 'internal'" in out
+    assert "field added" not in out
+
+
+def _write_scoped(path: Path, scope: str) -> None:
+    path.write_text(
+        f"---\nmeeting_date: 2026-12-08\nworkstream: SI RCA\nscope: {scope}\n---\nbody\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    "scope,daily,weekly,career",
+    [
+        ("siemens", True, True, True),
+        ("internal", False, False, True),
+        ("other-client", False, False, True),
+    ],
+)
+def test_membership_flags_use_synthesize_mode_scopes(env, scope, daily, weekly, career):
+    f = env.analyzed / f"2026-12-08T10-00-00 - Scoped {scope} - 2026-12-08 [ANALYZED].txt"
+    _write_scoped(f, scope)
+    rec = cs.build_snapshot(env.analyzed)[f.name]
+    assert (rec["in_daily"], rec["in_weekly"], rec["in_career"]) == (daily, weekly, career)
+
+
+def test_personal_file_is_in_no_synthesis_window(env):
+    rec = next(r for r in cs.build_snapshot(env.analyzed).values() if r["personal"])
+    assert (rec["in_daily"], rec["in_weekly"], rec["in_career"]) == (False, False, False)

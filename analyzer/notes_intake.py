@@ -38,7 +38,9 @@ from pathlib import Path
 import yaml
 
 from . import filesystem as fs
+from . import file_tags
 from . import filing
+from . import frontmatter
 from . import identity
 from . import manifest
 from .config import CONFIG
@@ -51,6 +53,8 @@ _WORKSTREAM_RE = re.compile(
 _MEETING_TYPE_RE = re.compile(
     r"^\s*Meeting\s*Type\s*:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE
 )
+
+_SCOPE_RE = re.compile(r"^\s*Scope\s*:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
 
 _KEY_VALUE_LINE_RE = re.compile(
     r"^\s*([A-Za-z][A-Za-z ]{2,40})\s*:\s*(.+?)\s*$", re.MULTILINE
@@ -319,6 +323,24 @@ def _extract_workstream_meeting_type(
     )
 
 
+def _explicit_scope(value) -> str | None:
+    """A note's own `scope` value if it is one of file_tags.SCOPES, else None (ignored)."""
+    if isinstance(value, str):
+        v = value.strip().strip("`'\"").lower()
+        if v in file_tags.SCOPES:
+            return v
+    return None
+
+
+def _body_scope(text: str) -> str | None:
+    """First valid `Scope: <value>` header line in a summary body; invalid values are ignored."""
+    for m in _SCOPE_RE.finditer(text):
+        scope = _explicit_scope(m.group(1))
+        if scope:
+            return scope
+    return None
+
+
 def _process_gdoc(src: Path, drive_service) -> dict | None:
     if drive_service is None:
         print(
@@ -374,12 +396,19 @@ def _process_md(src: Path, drive_service=None) -> dict | None:
     try:
         body = fs.read_text(src, drive_service)
     except OSError as e:
-        print(f"  [notes] {src.name}: read failed — {e}", file=sys.stderr)
+        name = _label(src.name)
+        detail = str(e) if name else f"{type(e).__name__} (details withheld)"
+        print(f"  [notes] {name or fs.personal_label(src.name)}: read failed — {detail}", file=sys.stderr)
         return None
     return _file_summary_body(src, body)
 
 
 # ---- shared summary-body filing (.gdoc + .md) ---------------------------
+
+
+def _label(src_name: str, text: str = "") -> str | None:
+    """Log name for a note, or None when it's (presumed) personal and must stay anonymous."""
+    return None if fs.presumed_personal(src_name, text) else src_name
 
 
 def _stamp_note(text: str, src_name: str) -> str:
@@ -390,9 +419,11 @@ def _stamp_note(text: str, src_name: str) -> str:
     try:
         return identity.stamp(text, src_name, reconcile_date=False).text
     except Exception as e:
+        name = _label(src_name, text)
+        detail = f"{type(e).__name__}: {e}" if name else type(e).__name__
         print(
-            f"  [notes] {src_name}: identity stamp failed "
-            f"({type(e).__name__}: {e}); filing unstamped",
+            f"  [notes] {name or fs.personal_label(src_name)}: identity stamp failed "
+            f"({detail}); filing unstamped",
             file=sys.stderr,
         )
         return text
@@ -407,13 +438,15 @@ def _file_summary_body(src: Path, body: str) -> dict | None:
     summaries carry the title in the filename). Workstream / Meeting Type
     are required body lines and fail closed if absent.
     """
+    name = _label(src.name, body) or fs.personal_label(src.name)
+    personal_log = name != src.name
     meeting_date, title = parse_gemini_header(body)
     if meeting_date is None:
         # No date on body line 1 — recover it from the filename.
         meeting_date = _date_from_filename(src.stem)
     if meeting_date is None:
         print(
-            f"  [notes] {src.name}: could not determine meeting date "
+            f"  [notes] {name}: could not determine meeting date "
             f"(no `Jun 01, 2026` / `June 1, 2026` on line 1 and no date in "
             f"the filename)",
             file=sys.stderr,
@@ -432,7 +465,7 @@ def _file_summary_body(src: Path, body: str) -> dict | None:
     ]
     if missing:
         parts = [
-            f"  [notes] {src.name}: missing required body line(s): "
+            f"  [notes] {name}: missing required body line(s): "
             f"{', '.join(missing)} (add `Workstream: X` / `Meeting Type: Y` "
             f"anywhere in the doc)"
         ]
@@ -440,7 +473,8 @@ def _file_summary_body(src: Path, body: str) -> dict | None:
             (m.group(1).strip(), m.group(2).strip())
             for m in _KEY_VALUE_LINE_RE.finditer(body)
         ]
-        parts.extend(f"    {h}" for h in _find_typo_hints(candidates, missing))
+        if not personal_log:  # hints quote body lines verbatim
+            parts.extend(f"    {h}" for h in _find_typo_hints(candidates, missing))
         print("\n".join(parts), file=sys.stderr)
         return None
 
@@ -452,32 +486,60 @@ def _file_summary_body(src: Path, body: str) -> dict | None:
     )
     output_path = CONFIG.analyzed_path / output_filename
 
-    output_text = (
-        "---\n"
-        f"meeting_date: {meeting_date.isoformat()}\n"
-        f"title: {title}\n"
-        f"workstream: {workstream}\n"
-        f"meeting_type: {meeting_type}\n"
-        "source: gemini-summary\n"
-        "---\n\n"
-        f"{body}"
+    # Values go through the frontmatter renderer (YAML-quoted as needed): a raw
+    # f-string breaks on titles like `Dr. Patel: results` or `[Personal] call`,
+    # and an unparseable block silently drops `scope: personal`.
+    output_text = frontmatter.set_fields(
+        f"---\n---\n\n{body}",
+        meeting_date=meeting_date,
+        title=title,
+        workstream=workstream,
+        meeting_type=meeting_type,
+        scope=_body_scope(body),
+        source="gemini-summary",
     )
 
+    text_for_scope = output_text
     try:
-        fs.write_text(output_path, _stamp_note(output_text, src.name))
+        stamped = _stamp_note(output_text, src.name)
+        scope, scope_source = fs.resolve_scope(stamped, src.name)
+        personal = scope == "personal"
+        if personal:
+            output_path = CONFIG.analyzed_path / fs.PERSONAL_DIR / output_filename
+        fs.write_text(output_path, stamped)
         fs.move_to_processed(
-            src, meeting_date, processed_root=CONFIG.notes_processed_path
+            src,
+            meeting_date,
+            processed_root=CONFIG.notes_processed_path,
+            personal=personal,
         )
     except Exception as e:
-        print(
-            f"  [notes] {src.name}: filing failed — {type(e).__name__}: {e}",
-            file=sys.stderr,
-        )
+        _print_filing_failed(src.name, text_for_scope, e)
         return None
 
     entry = manifest.record_note(src.name, output_filename=output_filename)
-    print(f"  [notes] {src.name} → {output_filename}")
+    if personal:
+        _print_quarantine(src.name, scope_source)
+    else:
+        print(f"  [notes] {src.name} → {output_filename}")
     return entry
+
+
+def _print_filing_failed(src_name: str, text: str, e: Exception) -> None:
+    # OSError text embeds the (title-bearing) target path.
+    name = _label(src_name, text)
+    if name:
+        msg = f"{name}: filing failed — {type(e).__name__}: {e}"
+    else:
+        msg = f"{fs.personal_label(src_name)}: filing failed — {type(e).__name__} (details withheld)"
+    print(f"  [notes] {msg}", file=sys.stderr)
+
+
+def _print_quarantine(src_name: str, scope_source: str) -> None:
+    print(
+        f"  [notes] PERSONAL scope: quarantined {fs.personal_label(src_name)} -> "
+        f"{fs.PERSONAL_DIR} [scope source: {scope_source}]"
+    )
 
 
 # ---- .txt fallback path -------------------------------------------------
@@ -537,13 +599,17 @@ def _process_txt(src: Path) -> dict | None:
     try:
         text = fs.read_text(src)
     except OSError as e:
-        print(f"  [notes] {src.name}: read failed — {e}", file=sys.stderr)
+        name = _label(src.name)
+        detail = str(e) if name else f"{type(e).__name__} (details withheld)"
+        print(f"  [notes] {name or fs.personal_label(src.name)}: read failed — {detail}", file=sys.stderr)
         return None
 
+    name = _label(src.name, text) or fs.personal_label(src.name)
+    personal_log = name != src.name
     parsed = parse_frontmatter(text)
     if parsed is None:
         print(
-            f"  [notes] {src.name}: missing or malformed YAML frontmatter "
+            f"  [notes] {name}: missing or malformed YAML frontmatter "
             f"(expected `---`-bounded block at top)",
             file=sys.stderr,
         )
@@ -553,17 +619,18 @@ def _process_txt(src: Path) -> dict | None:
     missing = validate_txt(metadata)
     if missing:
         parts = [
-            f"  [notes] {src.name}: missing required field(s): {', '.join(missing)}"
+            f"  [notes] {name}: missing required field(s): {', '.join(missing)}"
         ]
         candidates = [(k, str(v)) for k, v in metadata.items()]
-        parts.extend(f"    {h}" for h in _find_typo_hints(candidates, missing))
+        if not personal_log:  # hints quote frontmatter values verbatim
+            parts.extend(f"    {h}" for h in _find_typo_hints(candidates, missing))
         print("\n".join(parts), file=sys.stderr)
         return None
 
     meeting_date = _coerce_meeting_date(metadata["meeting_date"])
     if meeting_date is None:
         print(
-            f"  [notes] {src.name}: meeting_date {metadata['meeting_date']!r} "
+            f"  [notes] {name}: meeting_date {metadata['meeting_date']!r} "
             f"is not a valid YYYY-MM-DD date",
             file=sys.stderr,
         )
@@ -574,20 +641,36 @@ def _process_txt(src: Path) -> dict | None:
     )
     output_path = CONFIG.analyzed_path / output_filename
 
+    text_for_scope = full_text
     try:
-        fs.write_text(output_path, _stamp_note(full_text, src.name))
+        stamped = _stamp_note(full_text, src.name)
+        # An explicit `scope:` in the note's frontmatter is read by the resolver
+        # as the note's own label; invalid values are ignored (rules/default).
+        if _explicit_scope(metadata.get("scope")) is None and "scope" in metadata:
+            print(
+                f"  [notes] {name}: ignoring invalid scope {metadata.get('scope')!r}",
+                file=sys.stderr,
+            )
+        scope, scope_source = fs.resolve_scope(stamped, src.name)
+        personal = scope == "personal"
+        if personal:
+            output_path = CONFIG.analyzed_path / fs.PERSONAL_DIR / output_filename
+        fs.write_text(output_path, stamped)
         fs.move_to_processed(
-            src, meeting_date, processed_root=CONFIG.notes_processed_path
+            src,
+            meeting_date,
+            processed_root=CONFIG.notes_processed_path,
+            personal=personal,
         )
     except Exception as e:
-        print(
-            f"  [notes] {src.name}: filing failed — {type(e).__name__}: {e}",
-            file=sys.stderr,
-        )
+        _print_filing_failed(src.name, text_for_scope, e)
         return None
 
     entry = manifest.record_note(src.name, output_filename=output_filename)
-    print(f"  [notes] {src.name} → {output_filename}")
+    if personal:
+        _print_quarantine(src.name, scope_source)
+    else:
+        print(f"  [notes] {src.name} → {output_filename}")
     return entry
 
 

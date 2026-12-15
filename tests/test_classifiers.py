@@ -247,7 +247,10 @@ def test_row_constants_are_pinned():
     assert tc.ROW_Z_PROJECT == "Z-Project Support"
     assert tc.ROW_SI_B == "SI-B Migration"
     assert tc.ROW_ADMIN == "Z-Administrative Tasks"
-    assert tc._ALL_ROWS == [tc.ROW_DISW, tc.ROW_PRESALES, tc.ROW_SI_B, tc.ROW_Z_PROJECT, tc.ROW_ADMIN]
+    assert tc.ROW_OTHER_CLIENT == "Other Client / Non-Siemens Presales"
+    assert tc._ALL_ROWS == [
+        tc.ROW_DISW, tc.ROW_PRESALES, tc.ROW_SI_B, tc.ROW_OTHER_CLIENT, tc.ROW_Z_PROJECT, tc.ROW_ADMIN,
+    ]
 
 
 @pytest.mark.parametrize("title,workstream,expected", [

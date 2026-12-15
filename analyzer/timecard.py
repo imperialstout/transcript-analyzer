@@ -55,6 +55,7 @@ from .synthesize import (
     _DATE_TOKEN,
 )
 from . import calendar_reader
+from . import file_tags
 
 # ---------------------------------------------------------------------------
 # Row constants — names must match what you paste into the timecard system
@@ -63,9 +64,10 @@ ROW_DISW = "Siemens Digital Industries Software (DISW)"
 ROW_PRESALES = "Presales"
 ROW_Z_PROJECT = "Z-Project Support"
 ROW_SI_B = "SI-B Migration"
+ROW_OTHER_CLIENT = "Other Client / Non-Siemens Presales"
 ROW_ADMIN = "Z-Administrative Tasks"
 
-_ALL_ROWS = [ROW_DISW, ROW_PRESALES, ROW_SI_B, ROW_Z_PROJECT, ROW_ADMIN]
+_ALL_ROWS = [ROW_DISW, ROW_PRESALES, ROW_SI_B, ROW_OTHER_CLIENT, ROW_Z_PROJECT, ROW_ADMIN]
 
 # ---------------------------------------------------------------------------
 # Keyword sets for title-based classification
@@ -188,7 +190,41 @@ def _is_noise_file(meta: _FileMeta) -> bool:
     return len(head) < 800 and bool(_NOISE_BODY_KW.search(head))
 
 
-def _classify(meta: _FileMeta) -> str:
+def _personal_metas(analyzed_path: Path, days: set[date], tags: dict) -> list[_FileMeta]:
+    """Personal-scope analyses in ``days`` — the Analyzed/ root plus the _Personal/
+    quarantine. Used only to suppress matching calendar events."""
+    personal_dir = analyzed_path / file_tags._PERSONAL_DIR
+    candidates = list(analyzed_path.glob("*[[]ANALYZED[]]*"))
+    if personal_dir.is_dir():
+        candidates += personal_dir.rglob("*[[]ANALYZED[]]*")
+    out = []
+    for f in candidates:
+        if not f.is_file() or _meeting_date(f) not in days:
+            continue
+        if file_tags.scope_of(f, tags=tags) == "personal":
+            out.append(_parse_meta(f))
+    return out
+
+
+def _classify(meta: _FileMeta, tags: Optional[dict] = None) -> Optional[str]:
+    """Return the timecard row for a file, or None when it must not be billed at all (personal).
+
+    ``tags`` is a preloaded ``file_tags.load()`` dict; ``None`` loads the sidecar for this call.
+    """
+    # Scope pre-check. Only an explicit scope (_Personal path, sidecar override, or the
+    # model's frontmatter) short-circuits; a rules-derived "internal" falls through to the
+    # keyword logic below, which has its own priority order (e.g. DISW outranks admin
+    # title keywords). Calendar stubs carry no file, so they skip the check entirely.
+    if meta.path != Path("."):
+        scope, source = file_tags.scope_resolution(meta.path, tags=tags)
+        if source not in ("rules", "default"):
+            if scope == "personal":
+                return None
+            if scope == "internal":
+                return ROW_ADMIN
+            if scope == "other-client":
+                return ROW_OTHER_CLIENT
+
     ws_lower = meta.workstream.lower().strip()
     title_lower = meta.title.lower()
     participants_lower = {p.lower() for p in meta.participants}
@@ -403,9 +439,12 @@ def run_timecard(target_date: Optional[date] = None) -> int:
     week_days = [monday + timedelta(days=i) for i in range(5)]  # Mon–Fri
     week_end = monday + timedelta(days=4)
 
+    # Sidecar is read once per run and shared with file selection and classification.
+    tags = file_tags.load()
+
     # Collect files for the whole week (daily mode windows to a single day;
     # we need Mon-Fri so scan weekly window then filter to exact days)
-    files = _files_for_mode("weekly", analyzed_path, target_date=week_end)
+    files = _files_for_mode("weekly", analyzed_path, target_date=week_end, tags=tags)
     # Narrow to Mon–Fri of target week
     week_day_set = set(week_days)
     files = [f for f in files if (_d := _meeting_date(f)) and _d in week_day_set]
@@ -417,17 +456,23 @@ def run_timecard(target_date: Optional[date] = None) -> int:
     for m in skipped:
         print(f"  [skipped-noise] {m.meeting_date} — {m.title}")
     for m in metas:
-        m.row = _classify(m)
+        m.row = _classify(m, tags)
         m.duration_min = _duration(m)
 
-    # Fetch calendar events for the week and identify gaps (meetings with no transcript)
-    cal_events = calendar_reader.fetch_range(monday, week_end)
+    # Personal analyses must still consume their matching calendar event, or the
+    # event resurfaces as a cal-only stub carrying the personal title/duration.
+    # _files_for_mode already drops personal files, so they are gathered here
+    # (titles only — never printed, billed, or summarized).
     analyzed_titles_by_day: dict[date, set[str]] = {}
-    for m in metas:
+    for m in metas + _personal_metas(analyzed_path, week_day_set, tags):
         if m.meeting_date:
             analyzed_titles_by_day.setdefault(m.meeting_date, set()).add(
                 m.title.lower().strip()
             )
+    metas = [m for m in metas if m.row is not None]  # personal never reaches the timecard
+
+    # Fetch calendar events for the week and identify gaps (meetings with no transcript)
+    cal_events = calendar_reader.fetch_range(monday, week_end)
 
     # Calendar-only stubs: events that have no matching analyzed file
     cal_stubs: list[_CalStub] = []
@@ -561,6 +606,10 @@ def run_timecard(target_date: Optional[date] = None) -> int:
     ]
 
     for row in _ALL_ROWS:
+        # Shown only in weeks that have such work, so a corpus without other-client
+        # files renders exactly as it did before the row existed.
+        if row == ROW_OTHER_CLIENT and all(c == "—" for c in output_rows[row].values()):
+            continue
         lines.append(f"## {row}")
         lines.append("")
         for i, d in enumerate(week_days):

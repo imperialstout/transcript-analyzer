@@ -199,17 +199,19 @@ _MODE_LABELS = {
 }
 
 
-def _index_files(*roots: Path) -> dict[str, Path]:
+def _index_files(*roots: Path, skip_dirs: tuple[str, ...] = ()) -> dict[str, Path]:
     """Map NFC-normalized filename -> path across each root and its subfolders.
 
     One walk replaces a per-row search; NFC-normalizing both sides absorbs the
     macOS NFD / Drive NFC filename mismatch. First root wins on collisions.
+    Subfolders named in ``skip_dirs`` are not descended into.
     """
     import os as _os
     import unicodedata
     idx: dict[str, Path] = {}
     for root in roots:
-        for _dir, _, _files in _os.walk(root):
+        for _dir, _dirs, _files in _os.walk(root):
+            _dirs[:] = [d for d in _dirs if d not in skip_dirs]
             for f in _files:
                 idx.setdefault(unicodedata.normalize("NFC", f), Path(_dir) / f)
     return idx
@@ -256,14 +258,18 @@ def _is_archived(path: Path | str) -> bool:
 def _analyzed_files() -> list[dict]:
     import unicodedata
     from .config import CONFIG
+    from .file_tags import analysis_id
+    from .filesystem import PERSONAL_DIR
     from .manifest import load as load_manifest
     from .program_pulse import classify_program
     manifest = load_manifest()
     overrides = _load_program_overrides()
     rows = []
     analyzed_idx = _index_files(CONFIG.analyzed_path)
+    # Quarantined raw sources never get a transcript link, in any view.
     source_idx = _index_files(
-        CONFIG.processed_path, CONFIG.notes_processed_path, CONFIG.docs_processed_path
+        CONFIG.processed_path, CONFIG.notes_processed_path, CONFIG.docs_processed_path,
+        skip_dirs=(PERSONAL_DIR,),
     )
     for src, entry in sorted(manifest.items(), key=lambda x: x[1].get("analyzed_at", ""), reverse=True):
         if src.startswith("plaud:"):
@@ -271,6 +277,7 @@ def _analyzed_files() -> list[dict]:
         output = entry.get("output_filename", "")
         # Compute program: override wins, else classify from the Analyzed/ file
         program = overrides.get(output, "")
+        program_admin = False
         out_path = analyzed_idx.get(unicodedata.normalize("NFC", output)) if output else None
         src_path = source_idx.get(unicodedata.normalize("NFC", src))
         if not program and out_path:
@@ -278,10 +285,12 @@ def _analyzed_files() -> list[dict]:
                 program = classify_program(out_path)
                 if program == "_admin":
                     program = ""
+                    program_admin = True
             except Exception:
                 program = ""
         rows.append({
             "source": src,
+            "aid": analysis_id(src),
             "output": output,
             "output_path": str(out_path) if out_path else "",
             "archived": _is_archived(out_path) if out_path else False,
@@ -295,6 +304,7 @@ def _analyzed_files() -> list[dict]:
             "duration": entry.get("duration_seconds", 0),
             "mode": entry.get("mode", "transcript"),
             "program": program,
+            "program_admin": program_admin,
             "program_overridden": output in overrides,
         })
 
@@ -323,6 +333,7 @@ def _analyzed_files() -> list[dict]:
                 category = "synthesis"
             rows.append({
                 "source": fname,
+                "aid": "",
                 "output": fname,
                 "output_path": str(fpath),
                 "archived": False,
@@ -341,6 +352,171 @@ def _analyzed_files() -> list[dict]:
 
     rows.sort(key=lambda r: r.get("analyzed_at", ""), reverse=True)
     return rows
+
+
+_FILES_LOCS = ("root", "archived", "all")
+_FILES_SCOPES = ("all", "siemens", "nonsiemens", "personal")
+_NONSIEMENS_SCOPES = frozenset({"internal", "other-client"})
+
+
+def _norm_files_loc(value) -> str:
+    return value if value in _FILES_LOCS else "all"
+
+
+def _norm_files_scope(value) -> str:
+    return value if value in _FILES_SCOPES else "all"
+
+
+def _files_filter_args(source) -> dict:
+    """Non-default ?loc= / ?scope= from a request mapping, for redirects back to /files."""
+    out = {}
+    loc = _norm_files_loc(source.get("loc"))
+    scope = _norm_files_scope(source.get("scope"))
+    if loc != "all":
+        out["loc"] = loc
+    if scope != "all":
+        out["scope"] = scope
+    return out
+
+
+def _annotate_scope(rows: list[dict]) -> list[dict]:
+    """Add scope / scope_source to each analysis row; the sidecar is read once.
+
+    Rows with no analysis file (or synthesis outputs) have no meaningful scope
+    and get "" so they never show a misleading default badge.
+    """
+    from . import file_tags
+    tags = file_tags.load()
+    for r in rows:
+        if r.get("output_path") and r.get("mode") != "synthesis":
+            r["scope"], r["scope_source"] = file_tags.scope_resolution(r["output_path"], tags=tags)
+        else:
+            r["scope"], r["scope_source"] = "", ""
+    return rows
+
+
+def _scope_matches(scope: str, key: str) -> bool:
+    if key == "all":
+        return True
+    if key == "nonsiemens":
+        return scope in _NONSIEMENS_SCOPES
+    return scope == key
+
+
+# Dropdown order; file_tags.SCOPES is an unordered frozenset.
+_SCOPE_CHOICES = ("siemens", "internal", "other-client", "personal")
+_REDACTED_KEYS = ("aid", "analyzed_at", "archived", "category", "mode", "model", "cost", "scope", "scope_source")
+
+
+def _redact_row(r: dict) -> dict:
+    """A personal row for the mixed view: no title, names, paths, or project."""
+    out = {k: r.get(k) for k in _REDACTED_KEYS}
+    out.update(source="", output="", output_path="", source_path="", participants="",
+               shareable="", program="", program_admin=False, program_overridden=False,
+               redacted=True)
+    return out
+
+
+_DOWNLOAD_KINDS = ("transcript", "analysis")
+
+
+class DownloadRefused(Exception):
+    """Generic not-found; never says whether the item exists or is personal."""
+
+
+def _safe_basename(name) -> bool:
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and "/" not in name and "\\" not in name and "\x00" not in name)
+
+
+def _contained(path: Path, root: Path) -> bool:
+    """`path` resolves (symlinks followed) to a regular file under `root`, outside _Personal."""
+    from .filesystem import PERSONAL_DIR
+    try:
+        real, base = path.resolve(strict=True), root.resolve(strict=True)
+        rel = real.relative_to(base)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return PERSONAL_DIR not in rel.parts and real.is_file()
+
+
+def _download_target(aid: str, kind: str) -> Path:
+    """Resolve (aid, kind) to a file on disk, server-side only.
+
+    Raises DownloadRefused for anything unknown, unsafe or personal, and
+    file_tags.TagStoreUnreadable if the sidecar can't be read (a manual
+    `personal` tag might be hiding in it).
+    """
+    import unicodedata
+    from . import file_tags
+    from .config import CONFIG
+    from .filesystem import PERSONAL_DIR
+    from .manifest import load as load_manifest
+
+    if kind not in _DOWNLOAD_KINDS or not aid:
+        raise DownloadRefused()
+    tags = file_tags.load_strict()
+    hit = next(
+        ((k, e) for k, e in load_manifest().items()
+         if not k.startswith("plaud:") and isinstance(e, dict) and file_tags.analysis_id(k) == aid),
+        None,
+    )
+    if hit is None:
+        raise DownloadRefused()
+    key, entry = hit
+    output = entry.get("output_filename")
+    if not _safe_basename(output) or not _safe_basename(key):
+        raise DownloadRefused()
+    if file_tags.manual_scope(tags.get(aid)) == "personal":
+        raise DownloadRefused()
+
+    # The analysis decides the item's scope; with no analysis on disk there's
+    # nothing to prove it isn't personal, so the transcript is refused too.
+    analysis = _index_files(CONFIG.analyzed_path, skip_dirs=(PERSONAL_DIR,)).get(
+        unicodedata.normalize("NFC", output))
+    if analysis is None or not _contained(analysis, CONFIG.analyzed_path):
+        raise DownloadRefused()
+    if file_tags.scope_resolution(analysis, tags=tags)[0] == "personal":
+        raise DownloadRefused()
+    if kind == "analysis":
+        return analysis
+
+    want = unicodedata.normalize("NFC", key)
+    for root in (CONFIG.processed_path, CONFIG.notes_processed_path, CONFIG.docs_processed_path):
+        src = _index_files(root, skip_dirs=(PERSONAL_DIR,)).get(want)
+        if src is not None and _contained(src, root):
+            return src
+    raise DownloadRefused()
+
+
+def _read_bytes(path: Path) -> bytes:
+    """open() with a short retry on EDEADLK (Drive File Provider under launchd)."""
+    import errno
+    for attempt in range(3):
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except OSError as e:
+            if e.errno != errno.EDEADLK or attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    raise OSError(f"unreadable: {path.name}")
+
+
+def _attachment_disposition(name: str) -> str:
+    """RFC 6266 / 5987: ASCII fallback plus a UTF-8 filename* for non-ASCII names."""
+    import unicodedata
+    from urllib.parse import quote
+    name = unicodedata.normalize("NFC", name)
+    fallback = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    fallback = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in fallback) or "download"
+    if fallback == name:
+        return f'attachment; filename="{name}"'
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _loc_matches(archived: bool, loc: str) -> bool:
+    return loc == "all" or (loc == "archived") == bool(archived)
 
 
 def _total_cost(rows: list[dict]) -> float:
@@ -386,6 +562,7 @@ def _shared_folder_url() -> str:
 _PAGE_TITLES = {
     "brief-state": "Brief State — Transcript Analyzer",
     "home": "Files — Transcript Analyzer",
+    "scope-confirm": "Confirm scope change — Transcript Analyzer",
     "prep": "Meeting Prep — Transcript Analyzer",
     "slack-paste": "Slack Paste — Transcript Analyzer",
     "run": "Run — Transcript Analyzer",
@@ -588,6 +765,10 @@ _HTML = """\
   .ta-badge-expired   { background: #fef1f1; color: var(--slds-g-color-error-2, #c23934); }
   .ta-badge-dropped   { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); }
   .ta-badge-overdue   { background: #fef1f1; color: var(--slds-g-color-error-2, #c23934); border: 1px solid #fac9c9; font-weight: 700; }
+  .ta-badge-scope-siemens      { background: #eaf1fb; color: var(--slds-g-color-brand-2, #0176d3); }
+  .ta-badge-scope-internal     { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); }
+  .ta-badge-scope-other-client { background: #fff3e0; color: var(--slds-g-color-warning-2, #dd7a01); }
+  .ta-badge-scope-personal     { background: #f5eafb; color: #6b3fa0; border: 1px solid #d9bdf0; }
   .ta-badge-archived  { background: var(--slds-g-color-surface-2, #f3f3f3); color: var(--slds-g-color-on-surface-4, #706e6b); font-size: 10px; margin-left: 6px; vertical-align: 1px; }
 
   /* ── Job panel ── */
@@ -851,6 +1032,34 @@ _HTML = """\
     border-color: var(--slds-g-color-border-3, #aeacab);
   }
 
+  /* ── Row actions menu (/files) — fixed-positioned by JS so table overflow can't clip it ── */
+  .ta-row-actions { white-space: nowrap; text-align: right; width: 1%; }
+  .ta-menu-btn { padding: 1px 8px; font-size: 14px; line-height: 1; letter-spacing: .05em; }
+  .ta-menu {
+    position: fixed; z-index: 200; min-width: 190px; padding: 4px 0;
+    background: var(--slds-g-color-surface-1, #fff);
+    border: 1px solid var(--slds-g-color-border-1, #e5e5e5);
+    border-radius: var(--slds-g-radius-border-2, 0.25rem);
+    box-shadow: var(--slds-g-shadow-2, 0 4px 16px rgba(0,0,0,.12));
+  }
+  .ta-menu[hidden] { display: none; }
+  .ta-menu-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    width: 100%; padding: 6px 12px; border: 0; background: none; text-align: left;
+    font: inherit; font-size: 12px; color: var(--slds-g-color-on-surface-2, #181818);
+    text-decoration: none; cursor: pointer; white-space: nowrap;
+  }
+  .ta-menu-item:hover:not([disabled]), .ta-menu-item:focus { background: var(--slds-g-color-surface-2, #f3f3f3); outline: none; }
+  .ta-menu-item:focus-visible { box-shadow: inset 2px 0 0 var(--slds-g-color-brand-2, #0176d3); }
+  .ta-menu-item[disabled] { cursor: default; color: var(--slds-g-color-on-surface-4, #706e6b); }
+  .ta-menu-check { font-size: 10px; color: var(--slds-g-color-on-surface-4, #706e6b); }
+  .ta-menu-group { border-top: 1px solid var(--slds-g-color-border-1, #e5e5e5); margin-top: 4px; padding-top: 4px; }
+  .ta-menu-group:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+  .ta-menu-heading {
+    padding: 4px 12px 2px; font-size: 10px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .06em; color: var(--slds-g-color-on-surface-4, #706e6b);
+  }
+
   /* ── Screen-reader only ── */
   .ta-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
                overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
@@ -999,6 +1208,10 @@ _HTML = """\
   .slds-color-scheme_dark .ta-badge-expired   { background: #3a1a1a; color: #f87171; }
   .slds-color-scheme_dark .ta-badge-dropped   { background: #2a2a2a; color: #888; }
   .slds-color-scheme_dark .ta-badge-archived  { background: #2a2a2a; color: #888; }
+  .slds-color-scheme_dark .ta-badge-scope-siemens      { background: #0e2a45; color: #60b0f4; }
+  .slds-color-scheme_dark .ta-badge-scope-internal     { background: #2a2a2a; color: #888; }
+  .slds-color-scheme_dark .ta-badge-scope-other-client { background: #2e1e00; color: #f5a623; }
+  .slds-color-scheme_dark .ta-badge-scope-personal     { background: #2a1a3a; color: #c08ef7; border-color: #4a2e66; }
   .slds-color-scheme_dark .ta-badge-overdue   { background: #3a1a1a; color: #f87171; border-color: #5a2e2e; }
 
   /* Flash messages */
@@ -1501,6 +1714,7 @@ document.querySelectorAll('details.ta-ops-drawer').forEach(function(d) {
 
 _HOME_BODY = """\
 {% if flash %}<div class="ta-flash ta-flash-{{ flash_type }}">{{ flash }}</div>{% endif %}
+{% if tags_error %}<div class="ta-flash ta-flash-err" role="alert">{{ tags_error }}</div>{% endif %}
 {% if job_running %}
 <div id="job-running-banner" class="ta-flash ta-flash-info" style="display:flex;align-items:center;gap:8px">
   <span class="ta-spinner"></span>
@@ -1509,10 +1723,10 @@ _HOME_BODY = """\
 {% endif %}
 
 <div class="ta-stats">
-  <div class="ta-stat"><div class="val">{{ rows|selectattr("mode","ne","synthesis")|list|length }}</div><div class="lbl">Total analyzed</div></div>
-  <div class="ta-stat"><div class="val">{{ rows|selectattr("mode","eq","transcript")|list|length }}</div><div class="lbl">Transcripts</div></div>
-  <div class="ta-stat"><div class="val">{{ rows|selectattr("mode","eq","notes")|list|length }}</div><div class="lbl">Notes filed</div></div>
-  <div class="ta-stat"><div class="val">{{ rows|selectattr("mode","eq","synthesis")|list|length }}</div><div class="lbl">Syntheses</div></div>
+  <div class="ta-stat"><div class="val">{{ stat_rows|selectattr("mode","ne","synthesis")|list|length }}</div><div class="lbl">Total analyzed</div></div>
+  <div class="ta-stat"><div class="val">{{ stat_rows|selectattr("mode","eq","transcript")|list|length }}</div><div class="lbl">Transcripts</div></div>
+  <div class="ta-stat"><div class="val">{{ stat_rows|selectattr("mode","eq","notes")|list|length }}</div><div class="lbl">Notes filed</div></div>
+  <div class="ta-stat"><div class="val">{{ stat_rows|selectattr("mode","eq","synthesis")|list|length }}</div><div class="lbl">Syntheses</div></div>
   <div class="ta-stat"><div class="val">${{ "%.2f"|format(total_cost) }}</div><div class="lbl">Total cost</div></div>
   {% if last_analyzed %}
   <div class="ta-stat"><div class="val" style="font-size:13px{% if last_analyzed_stale == 'danger' %};color:var(--slds-g-color-error-2,#c23934){% elif last_analyzed_stale == 'warn' %};color:var(--slds-g-color-warning-2,#dd7a01){% endif %}">{{ last_analyzed }}</div><div class="lbl">Last analyzed</div></div>
@@ -1521,11 +1735,16 @@ _HOME_BODY = """\
 
 <div class="ta-card">
   <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-    <h2 style="margin:0">Analyzed files — {{ rows|length }} total</h2>
-    <div style="display:flex;align-items:center;gap:8px">
+    <h2 id="files-heading" style="margin:0" data-total="{{ total_rows }}">Analyzed files — {% if rows|length != total_rows %}{{ rows|length }} of {% endif %}{{ total_rows }} total</h2>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <div id="files-loc" role="group" aria-label="Show analyses by location" data-loc="{{ loc }}" style="display:inline-flex;gap:2px">
         {% for key, label in (("root", "Root"), ("archived", "Archived"), ("all", "All")) %}
-        <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm" data-loc="{{ key }}" aria-pressed="{{ 'true' if loc == key else 'false' }}" onclick="filesSetLoc('{{ key }}')">{{ label }}</button>
+        <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm" data-loc="{{ key }}" aria-pressed="{{ 'true' if loc == key else 'false' }}" onclick="filesNav('loc','{{ key }}')">{{ label }}</button>
+        {% endfor %}
+      </div>
+      <div id="files-scope" role="group" aria-label="Show analyses by scope" data-scope="{{ scope }}" style="display:inline-flex;gap:2px">
+        {% for key, label in (("all", "All scopes"), ("siemens", "Siemens"), ("nonsiemens", "Non-Siemens"), ("personal", "Personal")) %}
+        <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm" data-scope-key="{{ key }}" aria-pressed="{{ 'true' if scope == key else 'false' }}" onclick="filesNav('scope','{{ key }}')">{{ label }}</button>
         {% endfor %}
       </div>
       <input id="files-search" type="search" aria-label="Filter analyzed files" placeholder="Filter…" oninput="filesFilter()"
@@ -1536,19 +1755,23 @@ _HOME_BODY = """\
       <span id="bulk-classify-status" style="font-size:11px;color:var(--slds-g-color-on-surface-4,#706e6b)"></span>
     </div>
   </div>
-  {% if rows %}
+  {% if total_rows and not rows %}
+  <div style="padding:24px 0;text-align:center;font-size:13px;color:var(--slds-g-color-on-surface-4,#706e6b)">No analyzed files match the current Location / Scope filters.</div>
+  {% elif rows %}
   <table id="files-table">
     <thead>
       <tr>
-        <th>Date</th><th>Analysis</th><th>Category</th><th>Project</th><th>Model</th><th>Cost</th><th>Shareable</th><th></th>
+        <th>Date</th><th>Analysis</th><th>Category</th><th>Project</th><th>Scope</th><th>Model</th><th>Cost</th><th>Shareable</th><th></th>
       </tr>
     </thead>
     <tbody id="files-tbody">
     {% for r in rows %}
-    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.source }} {{ r.category }} {{ r.program }}" data-participants="{{ r.participants }}" data-archived="{{ '1' if r.archived else '0' }}">
+    <tr data-search="{{ r.analyzed_at[:10] }} {{ r.output }} {{ r.source }} {{ r.category }} {{ r.program }} {{ r.scope }}" data-participants="{{ r.participants }}" data-archived="{{ '1' if r.archived else '0' }}" data-scope="{{ r.scope }}" data-aid="{{ r.aid }}">
       <td class="ta-muted" style="white-space:nowrap">{{ r.analyzed_at[:10] }}</td>
       <td class="td-source">
-        {% if r.output_path %}
+        {% if r.redacted %}
+          <span class="ta-muted" title="Personal item — choose the Personal scope filter to see details">(personal item)</span>
+        {% elif r.output_path %}
           <a class="ta-quick-link" href="/open-file?back=files&path={{ r.output_path|urlencode }}" title="Open analysis — {{ r.output_path }}">{{ r.output or r.source }}</a>
           {% if r.archived %}<span class="ta-badge ta-badge-archived" title="In Analyzed/_Archive — consumed by a Daily/Weekly synthesis">archived</span>{% endif %}
         {% else %}
@@ -1563,14 +1786,17 @@ _HOME_BODY = """\
         {% endif %}
       </td>
       <td style="white-space:nowrap">
-        {% if r.mode not in ("synthesis",) and r.output %}
+        {% if r.mode not in ("synthesis",) and r.output and not r.redacted %}
         <form method="post" action="/files/set-program" style="display:inline-flex;gap:4px;align-items:center">
           <input type="hidden" name="output" value="{{ r.output }}">
+          <input type="hidden" name="loc" value="{{ loc }}">
+          <input type="hidden" name="scope" value="{{ scope }}">
           <select name="program" class="ta-btn ta-btn-secondary ta-btn-sm"
                   style="padding:2px 4px;font-size:11px;max-width:140px{% if r.program_overridden %};font-weight:600{% endif %}"
                   onchange="this.form.submit()" title="{% if r.program_overridden %}Manually overridden{% else %}Auto-classified{% endif %}">
-            <option value="">— project —</option>
-            {% for p in programs %}<option value="{{ p.key }}" {% if r.program == p.key %}selected{% endif %}>{{ p.label }}</option>{% endfor %}
+            {% set sel = r.scope if r.scope in synthetic_keys else r.program %}
+            <option value="">— {% if r.program_admin %}internal{% elif r.scope == "other-client" %}other-client{% else %}project{% endif %} —</option>
+            {% for p in programs %}<option value="{{ p.key }}" {% if sel == p.key %}selected{% endif %}>{{ p.label }}</option>{% endfor %}
           </select>
           {% if r.program_overridden %}<span title="Manually overridden" style="font-size:10px;color:var(--slds-g-color-brand-2,#0176d3)">✎</span>{% endif %}
         </form>
@@ -1578,18 +1804,56 @@ _HOME_BODY = """\
         <span class="ta-muted">—</span>
         {% endif %}
       </td>
+      <td style="white-space:nowrap">
+        {% if r.scope %}<span class="ta-badge ta-badge-scope-{{ r.scope }}" title="Scope source: {{ r.scope_source }}">{{ r.scope }}</span>{% else %}<span class="ta-muted">—</span>{% endif %}
+      </td>
       <td class="ta-muted">{{ r.model or "—" }}</td>
       <td class="ta-muted">${{ "%.3f"|format(r.cost) }}</td>
       <td>{% if r.shareable %}<span style="color:var(--slds-g-color-success-2,#2e844a)">✓</span>{% else %}<span class="ta-muted">—</span>{% endif %}</td>
-      <td style="white-space:nowrap">
-        {% if r.source_path %}
-          <a class="ta-quick-link" href="/open-file?back=files&path={{ r.source_path|urlencode }}" title="Open source transcript — {{ r.source }}" aria-label="Open source transcript">transcript ↗</a>
+      <td class="ta-row-actions">
+        {% if not r.redacted %}
+        {# Personal rows (Personal filter) expose only the scope group: downloads are refused server-side anyway. #}
+        {% set dl_ok = r.aid and r.output_path and r.scope != "personal" and r.mode != "synthesis" %}
+        {% set can_dl_src = dl_ok and r.source_path %}
+        {% set can_open_src = r.source_path and r.scope != "personal" %}
+        {% set can_dl_out = dl_ok and r.output_path %}
+        {% set can_scope = r.scope and r.aid and not tags_error %}
+        {% if can_dl_src or can_open_src or can_dl_out or can_scope %}
+        <button type="button" class="ta-btn ta-btn-secondary ta-btn-sm ta-menu-btn" id="ta-mb-{{ loop.index }}"
+                aria-haspopup="menu" aria-expanded="false" aria-controls="ta-menu-{{ loop.index }}"
+                aria-label="Actions for {{ r.output or r.source }}" title="Actions">⋯</button>
+        <div class="ta-menu" id="ta-menu-{{ loop.index }}" role="menu" aria-labelledby="ta-mb-{{ loop.index }}" hidden>
+          {% if can_dl_src %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/files/download?aid={{ r.aid }}&kind=transcript" download>Download transcript</a>{% endif %}
+          {% if can_open_src %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/open-file?back=files&path={{ r.source_path|urlencode }}" title="Open source transcript locally — {{ r.source }}">Open transcript</a>{% endif %}
+          {% if can_dl_out %}<a role="menuitem" tabindex="-1" class="ta-menu-item" href="/files/download?aid={{ r.aid }}&kind=analysis" download>Download analysis</a>{% endif %}
+          {% if can_scope %}
+          <div role="group" aria-label="Change scope" class="ta-menu-group">
+            <div class="ta-menu-heading" aria-hidden="true">Change scope</div>
+            {% for s in scope_choices %}
+            {% if r.scope == s %}
+            <button type="button" role="menuitem" tabindex="-1" class="ta-menu-item" data-aid="{{ r.aid }}" data-to="{{ s }}" aria-current="true" disabled>{{ s }} <span class="ta-menu-check">✓ current</span></button>
+            {% else %}
+            <button type="button" role="menuitem" tabindex="-1" class="ta-menu-item" data-aid="{{ r.aid }}" data-to="{{ s }}"{% if s == "personal" or r.scope == "personal" %} title="Asks for confirmation first"{% endif %}>{{ s }}{% if s == "personal" or r.scope == "personal" %} <span class="ta-menu-check">confirm…</span>{% endif %}</button>
+            {% endif %}
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% endif %}
         {% endif %}
       </td>
     </tr>
     {% endfor %}
     </tbody>
   </table>
+  {% if not tags_error %}
+  <form id="files-scope-form" method="post" action="/files/set-scope" hidden>
+    <input type="hidden" name="aid" value="">
+    <input type="hidden" name="to" value="">
+    <input type="hidden" name="loc" value="{{ loc }}">
+    <input type="hidden" name="scope" value="{{ scope }}">
+  </form>
+  {% endif %}
   <div id="files-pagination" style="display:flex;align-items:center;gap:10px;margin-top:12px;padding-top:10px;border-top:1px solid var(--slds-g-color-border-1,#e5e5e5);font-size:12px;color:var(--slds-g-color-on-surface-4,#706e6b)">
     <button class="ta-btn ta-btn-secondary ta-btn-sm" id="files-prev" onclick="filesPage(-1)">← Prev</button>
     <span id="files-page-info"></span>
@@ -1615,23 +1879,25 @@ _HOME_BODY = """\
 </div>
 <script>
 (function() {
-  var _rows, _filtered, _page = 0, _perPage = 25, _loc = 'all';
+  var _rows, _filtered, _page = 0, _perPage = 25;
 
   function init() {
     _rows = Array.from(document.querySelectorAll('#files-tbody tr'));
-    var grp = document.getElementById('files-loc');
-    if (grp) _loc = grp.dataset.loc || 'all';
     applyFilters();
   }
 
+  // Location and Scope are applied server-side (?loc= / ?scope=); only the text box filters here.
   function applyFilters() {
     var q = ((document.getElementById('files-search') || {}).value || '').toLowerCase();
     _filtered = _rows.filter(function(r) {
-      if (_loc === 'root' && r.dataset.archived === '1') return false;
-      if (_loc === 'archived' && r.dataset.archived !== '1') return false;
       if (!q) return true;
       return ((r.dataset.search || '') + ' ' + (r.dataset.participants || '')).toLowerCase().includes(q);
     });
+    var h = document.getElementById('files-heading');
+    if (h) {
+      var all = parseInt(h.dataset.total, 10);
+      h.textContent = 'Analyzed files — ' + (_filtered.length === all ? '' : _filtered.length + ' of ') + all + ' total';
+    }
     _page = 0; render();
   }
 
@@ -1644,6 +1910,7 @@ _HOME_BODY = """\
     var start = _page * perPage;
     var end = perPage === 0 ? total : Math.min(start + perPage, total);
 
+    closeMenu(false);
     _rows.forEach(function(r) { r.style.display = 'none'; });
     _filtered.slice(start, end).forEach(function(r) { r.style.display = ''; });
 
@@ -1657,21 +1924,97 @@ _HOME_BODY = """\
     if (pg) pg.style.display = total <= (_perPage === 0 ? total + 1 : _perPage) && _perPage !== 0 && total <= _perPage ? 'none' : 'flex';
   }
 
+  // Row actions menu: one open at a time, fixed-positioned against the button.
+  var _openBtn = null;
+  function menuFor(btn) { return document.getElementById(btn.getAttribute('aria-controls')); }
+  function menuItems(menu) {
+    return Array.from(menu.querySelectorAll('[role="menuitem"]')).filter(function(i) { return !i.disabled; });
+  }
+  function closeMenu(refocus) {
+    if (!_openBtn) return;
+    var btn = _openBtn;
+    _openBtn = null;
+    menuFor(btn).hidden = true;
+    btn.setAttribute('aria-expanded', 'false');
+    if (refocus) btn.focus();
+  }
+  function placeMenu(btn, menu) {
+    var r = btn.getBoundingClientRect();
+    var h = menu.offsetHeight, w = menu.offsetWidth, gap = 4;
+    var below = window.innerHeight - r.bottom;
+    var top = (below < h + gap && r.top > below) ? Math.max(gap, r.top - h - gap) : r.bottom + gap;
+    var left = Math.min(Math.max(gap, r.right - w), window.innerWidth - w - gap);
+    menu.style.top = top + 'px';
+    menu.style.left = left + 'px';
+  }
+  function openMenu(btn, focusLast) {
+    if (_openBtn === btn) return;
+    closeMenu(false);
+    var menu = menuFor(btn);
+    menu.hidden = false;
+    placeMenu(btn, menu);
+    btn.setAttribute('aria-expanded', 'true');
+    _openBtn = btn;
+    var items = menuItems(menu);
+    if (items.length) items[focusLast ? items.length - 1 : 0].focus();
+  }
+  document.addEventListener('click', function(e) {
+    var btn = e.target.closest('.ta-menu-btn');
+    if (btn) {
+      if (_openBtn === btn) closeMenu(true); else openMenu(btn, false);
+      return;
+    }
+    var item = e.target.closest('.ta-menu [role="menuitem"]');
+    if (item && item.dataset.to) {
+      var f = document.getElementById('files-scope-form');
+      if (!f || item.disabled) return;
+      f.elements.aid.value = item.dataset.aid;
+      f.elements.to.value = item.dataset.to;
+      closeMenu(false);
+      f.submit();
+      return;
+    }
+    if (item) { closeMenu(false); return; }  // links: let the navigation/download proceed
+    if (_openBtn && !e.target.closest('.ta-menu')) closeMenu(false);
+  });
+  document.addEventListener('keydown', function(e) {
+    var btn = e.target.closest && e.target.closest('.ta-menu-btn');
+    if (btn && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      openMenu(btn, e.key === 'ArrowUp');
+      return;
+    }
+    if (!_openBtn) return;
+    var menu = menuFor(_openBtn);
+    if (e.key === 'Escape') { e.preventDefault(); closeMenu(true); return; }
+    if (!menu.contains(e.target)) return;
+    if (e.key === 'Tab') { closeMenu(false); return; }
+    var items = menuItems(menu), i = items.indexOf(document.activeElement);
+    if (!items.length) return;
+    var next = null;
+    if (e.key === 'ArrowDown') next = items[(i + 1) % items.length];
+    else if (e.key === 'ArrowUp') next = items[(i - 1 + items.length) % items.length];
+    else if (e.key === 'Home') next = items[0];
+    else if (e.key === 'End') next = items[items.length - 1];
+    else if ((e.key === ' ' || e.key === 'Spacebar') && e.target.tagName === 'A') { e.preventDefault(); e.target.click(); }
+    if (next) { e.preventDefault(); next.focus(); }
+  });
+  // A fixed menu would drift from its button; closing is simpler than tracking.
+  window.addEventListener('resize', function() { closeMenu(false); });
+  window.addEventListener('scroll', function() { closeMenu(false); }, true);
+
   window.filesPage = function(delta) { _page += delta; render(); };
   window.filesSetPerPage = function() {
     _perPage = parseInt(document.getElementById('files-per-page').value, 10);
     _page = 0; render();
   };
   window.filesFilter = applyFilters;
-  window.filesSetLoc = function(loc) {
-    _loc = loc;
-    document.querySelectorAll('#files-loc button').forEach(function(b) {
-      b.setAttribute('aria-pressed', b.dataset.loc === loc ? 'true' : 'false');
-    });
+  window.filesNav = function(name, value) {
     var u = new URL(window.location.href);
-    u.searchParams.set('loc', loc);
-    history.replaceState(null, '', u);
-    applyFilters();
+    u.searchParams.delete('flash');
+    u.searchParams.delete('ft');
+    if (value === 'all') u.searchParams.delete(name); else u.searchParams.set(name, value);
+    window.location.href = u.toString();
   };
 
   window.bulkClassify = function() {
@@ -1692,6 +2035,57 @@ _HOME_BODY = """\
   document.addEventListener('DOMContentLoaded', init);
 })();
 </script>
+"""
+
+_SCOPE_CONFIRM_BODY = """\
+<div class="ta-card">
+  <h2>{% if plan.kind == "quarantine" %}Mark as personal{% else %}Move out of personal{% endif %} — confirm</h2>
+  <p style="font-size:13px">Analysis: <strong>{{ plan.output }}</strong> → scope <strong>{{ plan.to }}</strong>.
+     Nothing has changed yet; nothing changes until you press Confirm.</p>
+  {% if plan.blockers %}
+  <div class="ta-flash ta-flash-err" role="alert">
+    <strong>Blocked — nothing will be changed:</strong>
+    <ul>{% for b in plan.blockers %}<li>{{ b }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  <h3 style="font-size:13px;margin:12px 0 4px">What will happen, in this order</h3>
+  <ol style="font-size:13px;line-height:1.6">
+    <li>Set the manual scope tag to <strong>{{ plan.to }}</strong> in the file-tags sidecar{% if plan.kind == "quarantine" %} (written first, so synthesis excludes it even if a later step fails){% endif %}.</li>
+    {% if plan.analyzed_move %}
+    <li>Move <code>{{ rel(plan.analyzed_move[0]) }}</code> → <code>{{ rel(plan.analyzed_move[1]) }}</code> (refuses to overwrite).</li>
+    {% endif %}
+    {% if plan.kind == "quarantine" %}
+    <li>{% if plan.shareable %}Delete the shareable sibling <code>{{ plan.shareable.name }}</code> (only if the move above succeeded).{% else %}No shareable sibling found — nothing to delete.{% endif %}</li>
+    <li>{% if plan.source_move %}Move raw source <code>{{ plan.source_move[0].name }}</code> from <code>{{ rel(plan.source_move[0].parent) }}</code> → <code>{{ rel(plan.source_move[1].parent) }}</code> (refuses to overwrite); its transcript link is hidden afterwards.{% else %}Raw source: {{ plan.source_note }}.{% endif %}</li>
+    <li>Drop {{ plan.items|length }} brief-state item{{ '' if plan.items|length == 1 else 's' }} sourced from this file{% if plan.items %}:
+      <ul>{% for i in plan.items %}<li>[{{ i.type }}] {{ i.text }}</li>{% endfor %}</ul>{% else %}.{% endif %}</li>
+    <li>{% if plan.alerts_note %}Alerts: {{ plan.alerts_note }}.{% else %}Remove {{ plan.alerts|length }} alert{{ '' if plan.alerts|length == 1 else 's' }} from alerts.json.{% endif %}</li>
+    {% else %}
+    <li>The shareable copy is <strong>not regenerated</strong>, and brief-state items dropped at quarantine are <strong>not restored</strong>.</li>
+    {% endif %}
+  </ol>
+  {% if plan.kind == "quarantine" %}
+  <h3 style="font-size:13px;margin:12px 0 4px">Review manually — not edited</h3>
+  {% if plan.mentions %}
+  <p style="font-size:12px" class="ta-muted">These synthesis outputs mention this file by title or id and may still contain its content:</p>
+  <ul style="font-size:12px">{% for m in plan.mentions %}<li><code>{{ rel(m) }}</code></li>{% endfor %}</ul>
+  {% else %}
+  <p style="font-size:12px" class="ta-muted">No pulses, deltas, trajectories, or STATUS.md files mention it by title or id.</p>
+  {% endif %}
+  {% endif %}
+  <div style="display:flex;gap:8px;margin-top:14px">
+    {% if not plan.blockers %}
+    <form method="post" action="/files/scope-apply">
+      <input type="hidden" name="aid" value="{{ plan.aid }}">
+      <input type="hidden" name="to" value="{{ plan.to }}">
+      <input type="hidden" name="loc" value="{{ loc }}">
+      <input type="hidden" name="scope" value="{{ scope }}">
+      <button type="submit" class="ta-btn {% if plan.kind == 'quarantine' %}ta-btn-destructive{% endif %}">Confirm</button>
+    </form>
+    {% endif %}
+    <a class="ta-btn ta-btn-secondary" href="{{ cancel_url }}">Cancel</a>
+  </div>
+</div>
 """
 
 _SETTINGS_BODY = """\
@@ -2650,6 +3044,18 @@ def _get_programs() -> list[dict]:
     return programs
 
 
+# Per-file Program dropdown only: these are scopes, not STATUS.md programs, so
+# they must never reach prep, backfill, prog-order or brief-state surfaces.
+_SYNTHETIC_PROGRAMS = (
+    {"key": "internal", "label": "— Internal (Salesforce) —"},
+    {"key": "other-client", "label": "— Other client / non-Siemens —"},
+)
+
+
+def _file_program_choices() -> list[dict]:
+    return _get_programs() + [dict(p) for p in _SYNTHETIC_PROGRAMS]
+
+
 _PROG_ORDER_PATH = Path("~/.config/transcript-analyzer/prog_order.json").expanduser()
 _DEFAULT_PROG_ORDER = [
     "SI-RCA", "SI-B-Migration", "DISW-RCA", "DISW-CPQ", "siemens-general",
@@ -2827,26 +3233,44 @@ def create_app():
     @app.get("/files")
     def files_page():
         from .config import CONFIG
-        rows = _analyzed_files()
+        from . import file_tags
+        all_rows = _annotate_scope(_analyzed_files())
         flash = request.args.get("flash", "")
         flash_type = request.args.get("ft", "ok")
-        loc = request.args.get("loc", "all")
-        if loc not in ("root", "archived", "all"):
-            loc = "all"
+        # Scope badges fall back to defaults when the sidecar can't be read, so a
+        # manual `personal` tag may be missing; disable editing and say so.
+        try:
+            file_tags.load_strict()
+            tags_error = ""
+        except file_tags.TagStoreUnreadable:
+            tags_error = "File-tags sidecar unreadable — manual scope tags are not shown and the Scope menu is disabled."
+        loc = _norm_files_loc(request.args.get("loc"))
+        scope = _norm_files_scope(request.args.get("scope"))
+        rows = [
+            _redact_row(r) if r["scope"] == "personal" and scope != "personal" else r
+            for r in all_rows
+            if _loc_matches(r["archived"], loc) and _scope_matches(r["scope"], scope)
+        ]
         with _job_lock:
             job_running = bool(_job and not _job["done"])
             job_label = _MODE_LABELS.get(_job["mode"], "job") if _job else ""
             job_output = _job["output"] if _job else ""
             job_done = _job["done"] if _job else True
 
-        _last_ts, _last_stale = _last_analyzed_at(rows)
+        _last_ts, _last_stale = _last_analyzed_at(all_rows)
         return _render(
             _HOME_BODY,
             page="home",
             loc=loc,
+            scope=scope,
+            scope_choices=_SCOPE_CHOICES,
+            tags_error=tags_error,
             rows=rows,
-            programs=_get_programs(),
-            total_cost=_total_cost(rows),
+            stat_rows=all_rows,
+            total_rows=len(all_rows),
+            programs=_file_program_choices(),
+            synthetic_keys=_NONSIEMENS_SCOPES,
+            total_cost=_total_cost(all_rows),
             last_analyzed=_last_ts,
             last_analyzed_stale=_last_stale,
             analyzed_path=str(CONFIG.analyzed_path),
@@ -2863,10 +3287,45 @@ def create_app():
     def files_set_program():
         output = request.form.get("output", "").strip()
         program = request.form.get("program", "").strip()
+        back = _files_filter_args(request.form)
         if not output:
-            return redirect(url_for("files_page"))
+            return redirect(url_for("files_page", **back))
 
-        _save_program_override(output, program)
+        import unicodedata
+        from . import file_tags
+        try:
+            tags = file_tags.load_strict()
+        except file_tags.TagStoreUnreadable as e:
+            return redirect(url_for("files_page", flash=f"Project unchanged — {e}", ft="err", **back))
+        index = file_tags.load_manifest_index()
+        key = index.get(unicodedata.normalize("NFC", output))
+        aid = file_tags.analysis_id(key) if key else ""
+        path = _index_files(CONFIG.analyzed_path).get(unicodedata.normalize("NFC", output))
+        current = file_tags.scope_resolution(path, tags=tags, manifest_index=index)[0] if path else ""
+
+        # The manual sidecar tag is the single write path for internal/other-client:
+        # it outranks the model's frontmatter scope, which an `_admin` override
+        # (a rules-tier signal) does not.
+        if program in _NONSIEMENS_SCOPES:
+            if not aid or not path:
+                return redirect(url_for("files_page", flash="Analysis not found", ft="err", **back))
+            if current == "personal":
+                return redirect(url_for(
+                    "files_page", ft="err",
+                    flash="Personal item — use the Scope menu (with confirmation) to move it out first",
+                    **back,
+                ))
+            try:
+                file_tags.set(aid, scope=program)
+            except Exception as e:
+                return redirect(url_for("files_page", flash=f"Scope unchanged — {e}", ft="err", **back))
+        else:
+            if program and aid and current in _NONSIEMENS_SCOPES:
+                try:
+                    file_tags.set(aid, scope="siemens")
+                except Exception as e:
+                    return redirect(url_for("files_page", flash=f"Project unchanged — {e}", ft="err", **back))
+            _save_program_override(output, program)
 
         # Cascade: re-assign any brief-state items sourced from this file
         cascaded = 0
@@ -2886,7 +3345,100 @@ def create_app():
             flash_msg = f"Project set to '{program}' — {cascaded} action item(s) updated"
         else:
             flash_msg = f"Project set to '{program}'" if program else "Project assignment cleared"
-        return redirect(url_for("files_page", flash=flash_msg, ft="ok"))
+        return redirect(url_for("files_page", flash=flash_msg, ft="ok", **back))
+
+    def _strict_tags_or_error():
+        from . import file_tags
+        try:
+            file_tags.load_strict()
+            return None
+        except file_tags.TagStoreUnreadable as e:
+            return f"Scope unchanged — file-tags sidecar unreadable ({e})"
+
+    def _files_back(flash_msg, ft, source):
+        return redirect(url_for("files_page", flash=flash_msg, ft=ft, **_files_filter_args(source)))
+
+    @app.post("/files/set-scope")
+    def files_set_scope():
+        from . import file_tags, quarantine
+        aid = request.form.get("aid", "").strip()
+        to = request.form.get("to", "").strip()
+        if to not in file_tags.SCOPES:
+            return _files_back("Invalid scope", "err", request.form)
+        err = _strict_tags_or_error()
+        if err:
+            return _files_back(err, "err", request.form)
+        plan = quarantine.plan(aid, to)
+        if plan is None:
+            return _files_back("Analysis not found", "err", request.form)
+        if plan.kind != "tag":
+            # Quarantine / un-quarantine move files: always confirm first.
+            return redirect(url_for("files_scope_confirm", aid=aid, to=to, **_files_filter_args(request.form)))
+        try:
+            file_tags.set(aid, scope=to)
+        except Exception as e:
+            return _files_back(f"Scope unchanged — {e}", "err", request.form)
+        return _files_back(f"Scope set to {to}", "ok", request.form)
+
+    @app.get("/files/scope-confirm")
+    def files_scope_confirm():
+        from . import file_tags, quarantine
+        aid = request.args.get("aid", "").strip()
+        to = request.args.get("to", "").strip()
+        if to not in file_tags.SCOPES:
+            return _files_back("Invalid scope", "err", request.args)
+        err = _strict_tags_or_error()
+        if err:
+            return _files_back(err, "err", request.args)
+        plan = quarantine.plan(aid, to)
+        if plan is None:
+            return _files_back("Analysis not found", "err", request.args)
+        if plan.kind == "tag":
+            return _files_back("Nothing to confirm — use the Scope menu", "info", request.args)
+
+        def rel(path):
+            for base in (CONFIG.analyzed_path.parent, CONFIG.call_transcripts_path.parent):
+                try:
+                    return str(Path(path).relative_to(base))
+                except ValueError:
+                    continue
+            return str(path)
+
+        back = _files_filter_args(request.args)
+        return _render(
+            _SCOPE_CONFIRM_BODY,
+            page="scope-confirm",
+            plan=plan,
+            rel=rel,
+            loc=back.get("loc", "all"),
+            scope=back.get("scope", "all"),
+            cancel_url=url_for("files_page", **back),
+        )
+
+    @app.post("/files/scope-apply")
+    def files_scope_apply():
+        from . import file_tags, quarantine
+        aid = request.form.get("aid", "").strip()
+        to = request.form.get("to", "").strip()
+        if to not in file_tags.SCOPES:
+            return _files_back("Invalid scope", "err", request.form)
+        err = _strict_tags_or_error()
+        if err:
+            return _files_back(err, "err", request.form)
+        # Re-plan from disk: the confirm page may be stale.
+        plan = quarantine.plan(aid, to)
+        if plan is None:
+            return _files_back("Analysis not found", "err", request.form)
+        if plan.blockers:
+            return _files_back("Nothing changed — " + "; ".join(plan.blockers), "err", request.form)
+        result = quarantine.apply(plan)
+        if result.failed:
+            msg = "Partial: " + "; ".join(result.failed) + (" | done: " + ", ".join(result.done) if result.done else "")
+            return _files_back(msg, "err", request.form)
+        notes = [n for n in (plan.source_note, plan.alerts_note) if n and plan.kind == "quarantine"]
+        msg = ("Marked personal" if plan.kind == "quarantine" else f"Moved out of personal → {to}") + \
+            " — " + ", ".join(result.done) + (f" ({'; '.join(notes)})" if notes else "")
+        return _files_back(msg, "ok", request.form)
 
     @app.post("/files/bulk-classify")
     def files_bulk_classify():
@@ -3032,6 +3584,33 @@ def create_app():
                 pass
         return redirect(url_for("settings", flash="Settings saved.", ft="ok"))
 
+    @app.get("/files/download")
+    def files_download():
+        from flask import Response
+        from . import file_tags
+
+        def page(status, msg):
+            return Response(f"<!doctype html><title>{status}</title><p>{msg}</p>"
+                            '<p><a href="/files">Back to files</a></p>',
+                            status=status, mimetype="text/html")
+
+        try:
+            path = _download_target(request.args.get("aid", "").strip(), request.args.get("kind", ""))
+        except file_tags.TagStoreUnreadable:
+            return page(503, "File-tags sidecar unreadable — downloads are disabled until it is fixed.")
+        except DownloadRefused:
+            return page(404, "File not found.")
+        try:
+            data = _read_bytes(path)
+        except OSError:
+            return page(500, "Could not read the file (Drive may still be syncing). Try again shortly.")
+        mimetype = "text/markdown" if path.suffix.lower() == ".md" else "text/plain"
+        resp = Response(data, mimetype=mimetype)
+        resp.charset = "utf-8"
+        resp.headers["Content-Disposition"] = _attachment_disposition(path.name)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
     @app.get("/open-file")
     def open_file():
         path = request.args.get("path", "")
@@ -3172,6 +3751,7 @@ def create_app():
             i for i in all_items
             if i.get("status") in ("complete", "dropped", "expired")
             and (i.get("closed_at") or "") >= week_ago
+            and not i.get("quarantined")  # dropped by a personal quarantine; text is personal
         ]
         recent_closed.sort(key=lambda i: i.get("closed_at", ""), reverse=True)
 
@@ -3454,12 +4034,16 @@ def create_app():
         source_pulse = item.get("source_pulse", "")
         if not source_pulse:
             return jsonify({"text": "(No source file linked to this item.)"}), 200
+        from .filesystem import PERSONAL_DIR
+        # Basename only: a crafted source_pulse must not reach into _Personal/ (or ../).
+        if Path(source_pulse).name != source_pulse or PERSONAL_DIR in source_pulse:
+            return jsonify({"text": f"Source file not found: {source_pulse}"}), 200
         try:
             analyzed_dir = CONFIG.analyzed_path
             source_path = analyzed_dir / source_pulse
             if not source_path.exists():
                 # Try partial match
-                candidates = [f for f in analyzed_dir.iterdir() if source_pulse in f.name]
+                candidates = [f for f in analyzed_dir.iterdir() if f.is_file() and source_pulse in f.name]
                 if candidates:
                     source_path = candidates[0]
                 else:

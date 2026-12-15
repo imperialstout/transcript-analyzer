@@ -297,3 +297,273 @@ def test_apply_refused_without_manifest_or_analyzed_dir(workcall, tmp_path, caps
 def test_apply_and_dry_run_are_mutually_exclusive(workcall):
     with pytest.raises(SystemExit):
         bf.main(["--apply", "--dry-run"])
+
+
+# --- --scope-report -------------------------------------------------------------
+
+from analyzer import program_pulse  # noqa: E402
+
+
+def _scoped(workstream="SI RCA", meeting_type="working-session", participants="[Alice Example]",
+            title=None, scope=None, body="Synthetic body.") -> str:
+    lines = ["---", "meeting_date: 2026-12-08", f"participants: {participants}",
+             f"workstream: {workstream}", f"meeting_type: {meeting_type}"]
+    if title:
+        lines.append(f"title: {title}")
+    if scope:
+        lines.append(f"scope: {scope}")
+    return "\n".join(lines + ["---", "", body, ""])
+
+
+def _name(title: str, stamp="2026-12-10T09-00-00") -> str:
+    return f"{stamp} - {title} - 2026-12-08 [ANALYZED].txt"
+
+
+def _overrides(workcall, mapping: dict) -> None:
+    program_pulse._OVERRIDES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    program_pulse._OVERRIDES_PATH.write_text(json.dumps(mapping), encoding="utf-8")
+
+
+def _scope_run(tmp_path, *argv) -> dict:
+    return _run(tmp_path, "--scope-report", *argv)
+
+
+def _fm(path: Path) -> dict:
+    return frontmatter.parse(path.read_text(encoding="utf-8"))[0]
+
+
+def _names(rows) -> list[str]:
+    return sorted(r["file"] for r in rows)
+
+
+def test_scope_report_lists_practice_one_on_one_and_apply_stamps(workcall, tmp_path):
+    f = _put(workcall.analyzed / _name("Weekly Check-in"),
+             _scoped(meeting_type="1:1", participants="[Alice Example, Tayo Sample]"))
+
+    dry = _scope_run(tmp_path)
+
+    assert dry["mode"] == "dry-run"
+    (row,) = dry["scope_internal"]
+    assert row["file"] == f.name
+    assert row["reason"] == "practice 1:1"
+    assert "scope" not in _fm(f)
+
+    applied = _scope_run(tmp_path, "--apply")
+
+    assert applied["mode"] == "apply"
+    assert applied["counts"]["stamped"] == 1
+    meta = _fm(f)
+    assert (meta["scope"], meta["scope_source"]) == ("internal", "rules")
+
+
+def test_scope_apply_second_run_is_noop(workcall, tmp_path):
+    f = _put(workcall.analyzed / _name("Tune-In Session"), _scoped())
+    _scope_run(tmp_path, "--apply")
+    after_first = f.read_bytes()
+
+    second = _scope_run(tmp_path, "--apply")
+
+    assert second["scope_internal"] == []
+    assert second["counts"]["stamped"] == 0
+    assert second["counts"]["existing_scope"] == 1
+    assert f.read_bytes() == after_first
+
+
+def test_scope_reasons_cover_override_admin_title_and_practice_title(workcall, tmp_path):
+    ov = _put(workcall.analyzed / _name("Budget Chat"), _scoped())
+    adm = _put(workcall.analyzed / _name("Tune-In Session", "2026-12-10T09-00-01"), _scoped())
+    tayo = _put(workcall.analyzed / _name("Tayo Sync", "2026-12-10T09-00-02"), _scoped())
+    _overrides(workcall, {ov.name: "_admin"})
+
+    report = _scope_run(tmp_path)
+
+    reasons = {r["file"]: r["reason"] for r in report["scope_internal"]}
+    assert reasons == {ov.name: "override", adm.name: "admin title", tayo.name: "practice title"}
+
+
+def test_workstream_internal_only_goes_to_review_list_and_is_not_stamped(workcall, tmp_path):
+    plain = _put(workcall.analyzed / _name("Program Sync"), _scoped(workstream="internal"))
+    quoted = _put(workcall.analyzed / _name("Other Sync", "2026-12-10T09-00-01"),
+                  _scoped(workstream='"Internal"'))
+    siemens = _put(workcall.analyzed / _name("Design Sync", "2026-12-10T09-00-02"), _scoped())
+    before = {p: p.read_bytes() for p in (plain, quoted, siemens)}
+
+    report = _scope_run(tmp_path, "--apply")
+
+    assert _names(report["review_workstream_internal"]) == sorted([plain.name, quoted.name])
+    assert report["scope_internal"] == []
+    assert report["counts"]["stamped"] == 0
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_existing_scope_is_counted_and_never_overwritten(workcall, tmp_path):
+    pers = _put(workcall.analyzed / _name("Career Chat"), _scoped(scope="personal"))
+    other = _put(workcall.analyzed / _name("Other Client Call", "2026-12-10T09-00-01"),
+                 _scoped(scope="other-client"))
+    before = {pers: pers.read_bytes(), other: other.read_bytes()}
+
+    report = _scope_run(tmp_path, "--apply")
+
+    assert report["counts"]["existing_scope"] == 2
+    assert report["existing_scope"]["by_value"] == {"other-client": 1, "personal": 1}
+    assert report["conflicts"] == []
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_frontmatter_scope_vs_rules_is_a_conflict_and_not_stamped(workcall, tmp_path):
+    f = _put(workcall.analyzed / _name("Weekly Check-in"),
+             _scoped(meeting_type="1:1", participants="[Tayo Sample]", scope="personal"))
+    g = _put(workcall.analyzed / _name("Tune-In Session", "2026-12-10T09-00-01"),
+             _scoped(scope="siemens"))
+    agree = _put(workcall.analyzed / _name("Tayo Sync", "2026-12-10T09-00-02"),
+                 _scoped(scope="internal"))
+    before = {p: p.read_bytes() for p in (f, g, agree)}
+
+    report = _scope_run(tmp_path, "--apply")
+
+    assert _names(report["conflicts"]) == sorted([f.name, g.name])
+    by_file = {c["file"]: c for c in report["conflicts"]}
+    assert (by_file[f.name]["frontmatter_scope"], by_file[f.name]["other_scope"]) == ("personal", "internal")
+    assert report["counts"]["stamped"] == 0
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_manual_scope_disagreeing_with_frontmatter_is_a_conflict(workcall, tmp_path):
+    from analyzer import file_tags
+
+    f = _put(workcall.analyzed / _name("Design Sync"), _scoped(scope="siemens"))
+    meta_aid = file_tags.analysis_id("Design Sync 2026-12-08.txt")
+    f.write_text(frontmatter.set_fields(f.read_text(encoding="utf-8"), analysis_id=meta_aid),
+                 encoding="utf-8")
+    file_tags.set(meta_aid, scope="other-client")
+
+    report = _scope_run(tmp_path)
+
+    (c,) = report["conflicts"]
+    assert (c["frontmatter_scope"], c["other_scope"], c["other_source"]) == ("siemens", "other-client", "manual")
+
+
+def test_override_vs_rules_conflict_is_flagged_and_not_stamped(workcall, tmp_path):
+    f = _put(workcall.analyzed / _name("Tune-In Session"), _scoped())
+    ok = _put(workcall.analyzed / _name("Tayo Sync", "2026-12-10T09-00-01"), _scoped())
+    _overrides(workcall, {f.name: "SI-RCA", ok.name: ""})
+    before = f.read_bytes()
+
+    report = _scope_run(tmp_path, "--apply")
+
+    (c,) = report["override_conflicts"]
+    assert (c["file"], c["override"]) == (f.name, "SI-RCA")
+    assert f.name not in _names(report["scope_internal"])
+    assert f.read_bytes() == before
+    assert "scope" in _fm(ok) and _fm(ok)["scope"] == "internal"
+
+
+def test_personal_folder_is_indexed_and_never_stamped_by_scope_apply(workcall, tmp_path):
+    p = _put(workcall.analyzed / "_Personal" / _name("Tayo Career Chat"), _scoped())
+    assert bf._nfc(p.name) in bf._index_analyses(workcall.analyzed)
+    before = p.read_bytes()
+
+    report = _scope_run(tmp_path, "--apply")
+
+    assert report["counts"]["personal_path"] == 1
+    assert report["scope_internal"] == []
+    assert p.read_bytes() == before
+
+
+def test_phase1_stamps_a_personal_manifest_entry(workcall, tmp_path):
+    p = _put(workcall.analyzed / "_Personal" / OUT, _analysis("2026-12-08"))
+    _manifest(workcall, {KEY: _entry(OUT)})
+
+    report = _run(tmp_path, "--apply")
+
+    assert report["counts"]["missing"] == 0
+    assert report["counts"]["would_stamp"] == 1
+    assert _fm(p)["source_file"] == KEY
+
+
+def test_personal_synthesis_files_do_not_count_as_existing_pulses(workcall):
+    pulse = "2026-12-09T18-00-00 - Daily Pulse - 2026-12-08 [DAILY PULSE].md"
+    _put(workcall.analyzed / "_Personal" / pulse, "x")
+
+    daily, _ = bf._synthesis_index(bf._index_analyses(workcall.analyzed))
+
+    assert daily == {}
+
+
+def test_scope_dry_run_writes_nothing(workcall, tmp_path):
+    files = [
+        _put(workcall.analyzed / _name("Tune-In Session"), _scoped()),
+        _put(workcall.analyzed / _name("Program Sync", "2026-12-10T09-00-01"), _scoped(workstream="internal")),
+        _put(workcall.analyzed / "_Personal" / _name("Career Chat"), _scoped()),
+        _put(workcall.analyzed / "_Archive" / "2026-12" / _name("Tayo Sync"), _scoped()),
+    ]
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
+
+    report = _scope_run(tmp_path)
+
+    assert report["mode"] == "dry-run"
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files} == before
+    assert not list(workcall.analyzed.rglob("*.tmp"))
+
+
+def test_scope_apply_skips_files_without_a_block_and_reports_them(workcall, tmp_path):
+    f = _put(workcall.analyzed / _name("Tune-In Session"), "Just prose, no frontmatter.\n")
+    before = f.read_bytes()
+
+    report = _scope_run(tmp_path, "--apply")
+
+    assert [n["file"] for n in report["scope_internal_no_block"]] == [f.name]
+    assert report["counts"]["stamped"] == 0
+    assert report["counts"]["internal_no_block"] == 1
+    assert f.read_bytes() == before
+
+
+def test_scope_apply_failure_on_one_file_does_not_abort_others(workcall, tmp_path, monkeypatch):
+    bad = _put(workcall.analyzed / _name("Tune-In Session"), _scoped())
+    good = _put(workcall.analyzed / _name("Tayo Sync", "2026-12-10T09-00-01"), _scoped())
+    real = bf.write_text
+
+    def flaky(path, text):
+        if Path(path) == bad:
+            raise OSError("disk says no")
+        return real(path, text)
+
+    monkeypatch.setattr(bf, "write_text", flaky)
+
+    report = _scope_run(tmp_path, "--apply")
+
+    assert report["counts"]["errors"] == 1
+    assert report["counts"]["stamped"] == 1
+    assert report["errors"][0]["file"] == bad.name
+    assert "scope" not in _fm(bad)
+    assert _fm(good)["scope"] == "internal"
+
+
+def test_scope_report_skips_shareable_and_synthesis_files(workcall, tmp_path):
+    _put(workcall.analyzed / "x - Tune-In [SHAREABLE].txt", _scoped())
+    _put(workcall.analyzed / "x - Daily Pulse [DAILY PULSE].md", _scoped())
+
+    report = _scope_run(tmp_path, "--apply")
+
+    assert report["counts"]["scanned"] == 0
+
+
+def test_scope_report_needs_no_manifest_and_prints_sections(workcall, tmp_path, capsys):
+    assert not workcall.manifest_path.exists()
+    _put(workcall.analyzed / _name("Tune-In Session"), _scoped())
+    _put(workcall.analyzed / _name("Program Sync", "2026-12-10T09-00-01"), _scoped(workstream="internal"))
+
+    assert bf.main(["--scope-report"]) == 0
+
+    out = capsys.readouterr().out
+    for header in ("SCOPE REPORT (DRY-RUN)", "(A) PROPOSED scope: internal", "(B) REVIEW LIST",
+                   "(C) EXISTING scope", "(D) CONFLICTS", "OVERRIDE-VS-RULES CONFLICTS", "(E) TOTALS"):
+        assert header in out
+    assert "Tune-In Session" in out and "admin title" in out
+    assert "Program Sync" in out
+
+
+def test_scope_report_refused_without_analyzed_dir(workcall, capsys):
+    workcall.analyzed.rmdir()
+    assert bf.main(["--scope-report"]) == 1
+    assert "Analyzed" in capsys.readouterr().err

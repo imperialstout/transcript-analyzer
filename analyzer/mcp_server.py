@@ -51,6 +51,10 @@ def _pp():
     from analyzer import program_pulse
     return program_pulse
 
+def _ft():
+    from analyzer import file_tags
+    return file_tags
+
 
 # ── Formatting helpers ───────────────────────────────────────────────────────
 
@@ -244,9 +248,12 @@ def get_recent_analyses(days: int = 7) -> str:
         return f"Analyzed folder not found: {analyzed}"
     cutoff = date.today() - timedelta(days=days)
     syn = _syn()
+    # Non-recursive glob never descends into _Personal/; scope_of catches root-level stragglers.
     files = sorted(analyzed.glob("*[ANALYZED]*"), reverse=True)
     results = []
     for f in files:
+        if not f.is_file() or _ft().scope_of(f) == "personal":
+            continue
         d = syn._meeting_date(f)
         if d and d >= cutoff:
             results.append((f, d))
@@ -268,9 +275,17 @@ def read_analysis(filename: str) -> str:
         filename: Basename of the file in the Analyzed folder.
     """
     cfg = _cfg()
+    not_found = f"File not found: {filename}"
+    # Basename only: blocks ../ traversal, absolute paths, and _Personal/ reach-in.
+    # Bare ".." (not substring) — titles like "Follow-up..." are legitimate basenames.
+    if filename in ("", ".", "..") or "/" in filename or "\\" in filename:
+        return not_found
     path = cfg.analyzed_path / filename
-    if not path.exists():
-        return f"File not found: {filename}"
+    if path.resolve().parent != cfg.analyzed_path.resolve() or not path.is_file():
+        return not_found
+    # Same message as a missing file so the tool never confirms a personal item exists.
+    if _ft().scope_of(path) == "personal":
+        return not_found
     return path.read_text(encoding="utf-8", errors="replace")
 
 

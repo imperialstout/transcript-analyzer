@@ -74,7 +74,26 @@ Cost dashboard (totals across `.processed.json`):
 jq '[.[] | .cost_usd] | add' .processed.json
 ```
 
-There is no test suite, linter config, or build step — runtime behavior is the contract.
+Run the test suite (pytest, ~900 tests; includes pinned-behavior tests and a stubbed pipeline harness):
+
+```bash
+python -m pytest -q
+```
+
+Corpus regression snapshot (read-only; records per-file date/scope/selection into `~/.cache/transcript-analyzer/corpus-snapshot-<label>.json`; `--diff` takes a label, not a path):
+
+```bash
+python bin/corpus_snapshot.py --label post-phaseN
+python bin/corpus_snapshot.py --diff post-phaseN    # compares in-memory current state to a saved label
+```
+
+Frontmatter backfill (dry-run by default; `--apply` writes; take an `Analyzed/` backup first; `--scope-report` prints the scope proposal + review list):
+
+```bash
+python bin/backfill_frontmatter.py [--scope-report] [--apply]
+```
+
+There is no linter config or build step.
 
 ## Configuration locations
 
@@ -128,7 +147,7 @@ A summary line `All done. N succeeded, M failed. Total cost: $X.` is printed at 
 | `catch-up` | (reuses `D1`) | one daily pulse **per backlog day** (`--since` lower-bounds it) | Sonnet | yes |
 | `program-pulse` | n/a | files newer than each STATUS.md watermark | Sonnet | **no** (writes to SiemensRCAGov, not Analyzed/) |
 
-**Selection keys on the *meeting date*, not the processing date.** `_meeting_date(path)` reads the authoritative frontmatter `meeting_date:` first, then the *trailing* filename token (`… - DATE [TAG]`), and only falls back to the first date token as a last resort — never the leading run-stamp. This matters because a late/bulk download (a vacation backlog) stamps every file's leading run-stamp with the download day; keying on that would collapse the whole backlog into one bucket with no `--date` able to separate it. (`filing._extract_meeting_date` also parses underscore source dates `2026_06_22` so new files' trailing token is correct too.) Note the **career incremental** cutoff is unrelated — it still uses the *leading* run-stamp (`_filed_timestamp`) deliberately, to mean "filed since the last review."
+**Selection keys on the *meeting date*, not the processing date.** `_meeting_date(path)` reads the authoritative frontmatter `meeting_date:` first, then the *trailing* filename token (`… - DATE [TAG]`), and only falls back to the first non-run-stamp date token as a last resort — never the leading run-stamp (files with only a run-stamp archive to `_Archive/unknown`). This matters because a late/bulk download (a vacation backlog) stamps every file's leading run-stamp with the download day; keying on that would collapse the whole backlog into one bucket with no `--date` able to separate it. (`filing._extract_meeting_date` also parses underscore source dates `2026_06_22` so new files' trailing token is correct too.) Note the **career incremental** cutoff is unrelated — it still uses the *leading* run-stamp (`_filed_timestamp`) deliberately, to mean "filed since the last review."
 
 Common flow: collect the in-window `[ANALYZED]` files (skipping `[SHAREABLE]`/`[DAILY PULSE]`/`[WEEKLY SUMMARY]`/`[SLACK DELTA]`/`[CAREER TRAJECTORY]`/`[PROGRAM REFERENCE]`), prepend the most recent prior synthesis **of the same type** as continuity context, bundle into one `claude -p` call, write to `Analyzed/` with the mode's tag (`.md`). The **program reference** (`[PROGRAM REFERENCE].md`) is injected as system context, not bundled as an input file.
 
@@ -220,7 +239,19 @@ The Gemini-export response starts with a UTF-8 BOM — `_fetch_gdoc_text` strips
 
 ### Frontmatter contract
 
-`prompts.frontmatter_instruction()` defines the YAML frontmatter the LLM must emit: `meeting_date`, `participants`, `workstream`, `meeting_type`, plus optional `tags`/`decisions_count`/`risks_surfaced`/`key_stakeholders_absent`. The `workstream` and `meeting_type` enums are fixed vocabularies — changes ripple into downstream consumers outside this repo.
+`prompts.frontmatter_instruction()` defines the YAML frontmatter the LLM must emit: `meeting_date`, `participants`, `workstream`, `meeting_type`, **`scope`** (`siemens` | `internal` | `other-client` | `personal`), plus optional `tags`/`decisions_count`/`risks_surfaced`/`key_stakeholders_absent`. The `workstream`, `meeting_type` and `scope` enums are fixed vocabularies — changes ripple into downstream consumers outside this repo.
+
+The pipeline also **stamps** fields the model doesn't write (`identity.stamp`, via `main._stamp_identity` / `notes_intake._stamp_note`): `source_file` (manifest key), `analysis_id` (`sha1(NFC(key))[:12]`, the stable identity used by the tag sidecar), and a reconciled `meeting_date` (filename date wins for transcripts; the model's value is kept as `meeting_date_model`; documents/notes and names with 2+ different dates are not reconciled). `scope_source: rules` is written only by `bin/backfill_frontmatter.py --apply`. Use `analyzer/frontmatter.py` (`find_block`/`parse`/`set_fields`) for any frontmatter edit — never hand-roll regexes or f-string YAML.
+
+### Scope (`file_tags.py`, `quarantine.py`)
+
+`file_tags.scope_resolution(path, *, text=None, tags=None) -> (scope, source)`; first match wins: path under `_Personal` (`path`) > manual sidecar `file-tags.json` in Drive, keyed by `analysis_id` (`manual`) > model frontmatter `scope` (`model`; a regex fallback recovers it if the YAML won't parse, and `personal` wins) > `rules_scope` (`rules`) > default `siemens` (`default`). `scope_of(path)` is the one-liner. `rules_scope` only ever returns `internal`: `_admin` program override, admin title keywords, Tayo title/filename, or a 1:1 with a Tayo participant (unquoted `1:1` parses as int 61 in YAML — handled).
+
+**Fail closed:** `file_tags.load_strict()` raises `TagStoreUnreadable` on any read/parse error (a missing file is an empty store). Every scope *gate* uses it (intake `filesystem.resolve_scope` — source stays in place, retried next run; `synthesize._files_for_mode`; `program_pulse._siemens_scoped` — abort). Display callers (UI, backfill, snapshot, timecard) use lenient `load()`.
+
+Consumers: daily / weekly / catch-up / program-pulse = `siemens` only (`synthesize._MODE_SCOPES`); career = siemens + internal + other-client; `personal` is never bundled anywhere. `_files_for_mode(..., scopes=None, tags=None)` — `scopes=None` keeps internal/other-client (the timecard relies on it) but always drops personal; pass a preloaded `tags` dict to avoid reloading the sidecar per call. Timecard: internal → `ROW_ADMIN`, other-client → `Other Client / Non-Siemens Presales` (not a client row), personal dropped (and matching calendar events are consumed, never listed).
+
+**Personal quarantine:** files with scope `personal` are written to `Analyzed/_Personal/` with no `[SHAREABLE]`, alerts, signal extraction or program-reference update; the manifest is still recorded (dedup works; `fuzzy_is_analyzed` scans `_Personal`); the source moves to `Call Transcripts/_Processed/_Personal/<YYYY-MM>/`. A `[SHAREABLE]` is only produced when something affirmed the scope (`scope_source != "default"`). Logs and notifications show `personal item <analysis_id>`, never titles. `mcp_server.read_analysis` refuses traversal and personal files. On `/files`, the Scope dropdown routes `personal` (and un-quarantine) through a confirm page (`analyzer/quarantine.py` `plan()` reads, `apply()` writes; order: tag → move analysis → delete shareable → move source → drop brief-state items → remove alerts); nothing touches disk before Confirm. Open Brad decision: the model prompt still says "if unsure, use siemens" and the router has no personal category.
 
 ### Output filename convention
 
@@ -260,7 +291,7 @@ Cross-repo sweep that keeps governance STATUS.md files in `~/code/SiemensRCAGov`
 
 **Flow:** for each STATUS.md found under `~/code/SiemensRCAGov`, read its YAML frontmatter `last_analyzed_file` watermark, find `[ANALYZED]` files newer than that watermark that classify to the same program, call Claude for a 3–5 bullet signal summary, append a dated block under `## Open signals`, and update the watermark. `--dry-run` prints the would-be output without writing.
 
-**Classification** (`classify_file(path)`) reads frontmatter from the analyzed file and applies a priority-ordered keyword map:
+**Classification** (`classify_program(path)`; non-`siemens` scope files are skipped first and reported as "Scope-skipped (non-siemens) files: N") reads frontmatter from the analyzed file and applies a priority-ordered keyword map:
 
 | Program key | Signals on |
 |---|---|

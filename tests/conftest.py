@@ -167,12 +167,13 @@ class StubClaude:
     program-reference code all still run -- only the subprocess is faked.
 
     Set `fail[kind] = Exception(...)` to make a call kind raise.
-    Kinds: classify, analyze, document, redact, reference, signals.
+    Kinds: classify, personal_check, analyze, document, redact, reference, signals.
     """
 
     def __init__(self):
         self.calls: list[Call] = []
         self.classification = "STANDUP"
+        self.personal_reply = "WORK"
         self.texts = {
             "analyze": CANNED_ANALYSIS,
             "document": CANNED_DOCUMENT,
@@ -192,6 +193,8 @@ class StubClaude:
     def _kind(self, prompt: str, system: str | None) -> str:
         if system is not None and system == router._ACTIVE.system:
             return "classify"
+        if system is not None and system == router._PERSONAL_SYSTEM:
+            return "personal_check"
         if system is not None and system == main_mod._REFERENCE_UPDATE_SYSTEM:
             return "reference"
         if system is not None and system == signal_extract._EXTRACT_SYSTEM:
@@ -209,7 +212,12 @@ class StubClaude:
         self.calls.append(Call(kind, model, prompt, system))
         if kind in self.fail:
             raise self.fail[kind]
-        text = self.classification if kind == "classify" else self.texts[kind]
+        if kind == "classify":
+            text = self.classification
+        elif kind == "personal_check":
+            text = self.personal_reply
+        else:
+            text = self.texts[kind]
         return {"result": text, "usage": dict(self.usage)}
 
 

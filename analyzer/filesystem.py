@@ -11,6 +11,51 @@ from . import drive_client
 from .config import CONFIG
 from .filing import LEADING_PREFIX
 
+# Quarantine folder name for personal-scope items (under both Analyzed/ and the
+# _Processed roots). file_tags imports this module, so it can't be imported here;
+# a test pins this equal to file_tags._PERSONAL_DIR.
+PERSONAL_DIR = "_Personal"
+
+
+def resolve_scope(text: str, manifest_key: str) -> tuple[str, str]:
+    """Return (scope, source) for a freshly produced analysis.
+
+    Same precedence as `file_tags.scope_resolution`, except the manual sidecar is
+    looked up by the manifest key itself: an analysis whose frontmatter couldn't
+    be stamped (no `analysis_id` in `text`) must still honor a manual override.
+
+    Raises `file_tags.TagStoreUnreadable` if the sidecar can't be read: callers
+    run this inside their fail-closed try, so the source stays in place with no
+    outputs or manifest record and is retried next run.
+    """
+    from . import file_tags  # lazy: file_tags imports this module
+
+    tags = file_tags.load_strict()
+    manual = file_tags.manual_scope(tags.get(file_tags.analysis_id(manifest_key)))
+    if manual is not None:
+        return manual, "manual"
+    return file_tags.scope_resolution(None, text=text, tags=tags)
+
+
+def personal_label(manifest_key: str) -> str:
+    """Log-safe stand-in for a personal item's title/filename."""
+    from . import file_tags
+
+    return f"personal item {file_tags.analysis_id(manifest_key)}"
+
+
+def presumed_personal(manifest_key: str, text: str = "") -> bool:
+    """Whether log lines about this item must withhold its title. Never raises.
+
+    Used before (or around) the authoritative `resolve_scope` call, so any
+    error -- notably an unreadable sidecar that may hold a manual `personal`
+    tag -- counts as personal.
+    """
+    try:
+        return resolve_scope(text, manifest_key)[0] == "personal"
+    except Exception:
+        return True
+
 # Optional imports — graceful degradation so uninstalled packages only break
 # the specific format, not the whole pipeline.
 try:
@@ -98,8 +143,11 @@ def move_to_processed(
     transcript_path: Path,
     meeting_date: date,
     processed_root: Path | None = None,
+    personal: bool = False,
 ) -> Path:
     root = processed_root or CONFIG.processed_path
+    if personal:
+        root = root / PERSONAL_DIR
     target_dir = root / f"{meeting_date.year:04d}-{meeting_date.month:02d}"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / transcript_path.name
@@ -132,7 +180,19 @@ def _dates_in(name: str) -> set[str]:
 
 
 def fuzzy_is_analyzed(transcript_path: Path) -> bool:
-    """Backstop for when the manifest is missing or out of sync.
+    return fuzzy_match(transcript_path) is not None
+
+
+def is_personal_output(path: Path) -> bool:
+    """True if `path` sits under Analyzed/_Personal/."""
+    try:
+        return PERSONAL_DIR in path.relative_to(CONFIG.analyzed_path).parts
+    except ValueError:
+        return False
+
+
+def fuzzy_match(transcript_path: Path) -> Path | None:
+    """Backstop for when the manifest is missing or out of sync; returns the match.
 
     Primary path: source filename has a 4-digit year date token — requires
     both a date-token overlap AND the core title as a substring. Date overlap
@@ -142,39 +202,42 @@ def fuzzy_is_analyzed(transcript_path: Path) -> bool:
     like "06-02 Title.txt") — does a title-only match with a higher confidence
     bar (needle >= 15 chars) so short generic titles still can't false-positive.
 
-    Both paths search Analyzed/ AND Analyzed/_Archive/ so a file that was
-    archived after a prior synthesis run is still detected as already done.
+    Both paths search Analyzed/, Analyzed/_Archive/ AND Analyzed/_Personal/ so a
+    file that was archived after a prior synthesis run, or quarantined as
+    personal, is still detected as already done (a re-dropped personal source
+    must not be re-analyzed).
     """
     analyzed_root = CONFIG.analyzed_path
     if not analyzed_root.exists():
-        return False
+        return None
     needle = _core_title(transcript_path.name)
     if len(needle) < 5:
-        return False
+        return None
     transcript_dates = _dates_in(transcript_path.name)
     no_date_source = not transcript_dates
 
     # Higher confidence bar when source has no date to anchor the match.
     if no_date_source and len(needle) < 15:
-        return False
+        return None
 
     def _all_analyzed():
         for f in analyzed_root.iterdir():
             if not f.is_dir():
                 yield f
-        archive = analyzed_root / "_Archive"
-        if archive.exists():
-            for f in archive.rglob("*"):
-                if not f.is_dir():
-                    yield f
+        for sub in ("_Archive", PERSONAL_DIR):
+            folder = analyzed_root / sub
+            if folder.exists():
+                for f in folder.rglob("*"):
+                    if not f.is_dir():
+                        yield f
 
     for analyzed in _all_analyzed():
         if not no_date_source:
             if not transcript_dates & _dates_in(analyzed.stem):
                 continue
         if needle in _normalize(analyzed.stem):
-            return True
-    return False
+            return analyzed
+    return None
 
 
 def read_text(path: Path, drive_service=None) -> str:

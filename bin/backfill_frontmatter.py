@@ -14,6 +14,16 @@ deletes anything. No LLM calls, no network.
     python bin/backfill_frontmatter.py                  # dry-run report
     python bin/backfill_frontmatter.py --json out.json  # + machine-readable detail
     python bin/backfill_frontmatter.py --apply          # stamp files in place
+
+--scope-report is a separate, rules-only mode (no manifest, no LLM): it proposes
+`scope: internal` for files the deterministic rules call internal, lists
+`workstream: internal` files that matched no rule for a manual decision, and
+flags frontmatter / manual / override disagreements. With --apply it stamps only
+the proposed-internal files (`scope`, `scope_source: rules`); it never overwrites
+an existing scope and never touches review-list or conflict files.
+
+    python bin/backfill_frontmatter.py --scope-report            # dry-run report
+    python bin/backfill_frontmatter.py --scope-report --apply    # stamp section A
 """
 from __future__ import annotations
 
@@ -31,7 +41,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analyzer import identity, synthesize  # noqa: E402
+from analyzer import file_tags, frontmatter, identity, program_pulse, synthesize  # noqa: E402
 from analyzer import manifest as manifest_mod  # noqa: E402
 from analyzer.config import CONFIG  # noqa: E402
 from analyzer.filesystem import write_text  # noqa: E402
@@ -41,6 +51,7 @@ _NO_BLOCK_PREVIEW = 15
 _CORRECTION_PREVIEW = 10**9
 _DAILY_TAGS = ("[DAILY PULSE]",)
 _WEEKLY_TAGS = ("[WEEKLY SUMMARY]", "[SLACK DELTA]")
+_PERSONAL_DIR = "_Personal"
 
 
 def _nfc(name: str) -> str:
@@ -48,20 +59,21 @@ def _nfc(name: str) -> str:
 
 
 def _index_analyses(analyzed: Path) -> dict[str, Path]:
-    """NFC filename -> path for the Analyzed/ root and everything under _Archive/.
+    """NFC filename -> path for the Analyzed/ root, _Archive/** and _Personal/**.
 
     NFC on both sides absorbs the macOS NFD / Drive NFC filename mismatch. The
-    root wins over an archive copy of the same name.
+    root wins over an archive copy of the same name, which wins over _Personal.
     """
     idx: dict[str, Path] = {}
     for f in sorted(analyzed.iterdir()):
         if f.is_file():
             idx.setdefault(_nfc(f.name), f)
-    archive = analyzed / "_Archive"
-    if archive.is_dir():
-        for d, _, files in os.walk(archive):
-            for name in sorted(files):
-                idx.setdefault(_nfc(name), Path(d) / name)
+    for sub in ("_Archive", _PERSONAL_DIR):
+        folder = analyzed / sub
+        if folder.is_dir():
+            for d, _, files in os.walk(folder):
+                for name in sorted(files):
+                    idx.setdefault(_nfc(name), Path(d) / name)
     return idx
 
 
@@ -86,6 +98,8 @@ def _synthesis_index(idx: dict[str, Path]) -> tuple[dict[date, list[str]], dict[
     daily: dict[date, list[str]] = {}
     weekly: dict[date, list[str]] = {}
     for name, path in sorted(idx.items()):
+        if _PERSONAL_DIR in path.parts:
+            continue  # personal synthesis never counts as an existing Siemens pulse
         for tags, bucket, norm in (
             (_DAILY_TAGS, daily, lambda d: d),
             (_WEEKLY_TAGS, weekly, _monday),
@@ -296,15 +310,226 @@ def format_report(r: dict) -> str:
     return "\n".join(lines)
 
 
+# --- --scope-report -------------------------------------------------------------
+
+_SCOPE_KEY = "scope"
+
+
+def _scope_title(meta: dict, path: Path) -> str:
+    # Mirrors the title derivation inside file_tags.rules_scope.
+    title = file_tags._as_str(meta.get("title"))
+    if not title:
+        title = program_pulse._TITLE_STRIP.sub("", path.stem).strip()
+    return title
+
+
+def _internal_reason(meta: dict, path: Path) -> str:
+    """Why rules_scope said internal (it only returns the verdict)."""
+    if program_pulse._load_overrides().get(path.name) == program_pulse._ADMIN_PROGRAM:
+        return "override"
+    title = _scope_title(meta, path)
+    if program_pulse._ADMIN_TITLE_KW.search(title):
+        return "admin title"
+    if synthesize._TAYO_RE.search(path.name) or synthesize._TAYO_RE.search(title):
+        return "practice title"
+    return "practice 1:1"
+
+
+def _existing_scope(meta: dict) -> str | None:
+    value = meta.get(_SCOPE_KEY)
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower()
+    return None
+
+
+def _is_workstream_internal(meta: dict) -> bool:
+    ws = meta.get("workstream")
+    return isinstance(ws, str) and ws.strip().lower() == "internal"
+
+
+def build_scope_report(apply: bool) -> dict:
+    analyzed = CONFIG.analyzed_path
+    idx = _index_analyses(analyzed)
+    tags = file_tags.load()
+    overrides = program_pulse._load_overrides()
+
+    counts = dict.fromkeys(
+        ("scanned", "personal_path", "existing_scope", "proposed_internal", "internal_no_block",
+         "review_workstream_internal", "conflicts", "override_conflicts", "stamped", "errors"), 0,
+    )
+    proposed: list[dict] = []
+    internal_no_block: list[dict] = []
+    review: list[dict] = []
+    existing = {"by_value": {}, "by_source": {}, "files": []}
+    conflicts: list[dict] = []
+    override_conflicts: list[dict] = []
+    errors: list[dict] = []
+    resolved_by_scope: dict[str, int] = {}
+    paths: dict[str, Path] = {}
+
+    for name, path in sorted(idx.items()):
+        if "[ANALYZED]" not in name:
+            continue
+        counts["scanned"] += 1
+        try:
+            text = path.read_text(encoding="utf-8")
+            meta = frontmatter.parse(text)[0]
+            has_block = frontmatter.find_block(text) is not None
+            scope, source = file_tags.scope_resolution(path, text=text, tags=tags)
+            rules_internal = file_tags.rules_scope(meta, path) == "internal"
+        except Exception as e:
+            counts["errors"] += 1
+            errors.append({"file": path.name, "error": f"{type(e).__name__}: {e}"})
+            continue
+
+        resolved_by_scope[scope] = resolved_by_scope.get(scope, 0) + 1
+        is_personal_path = source == "path"
+        if is_personal_path:
+            counts["personal_path"] += 1
+
+        override = overrides.get(path.name)
+        override_vs_rules = (
+            rules_internal and isinstance(override, str)
+            and override.strip() not in ("", program_pulse._ADMIN_PROGRAM)
+        )
+        if override_vs_rules:
+            counts["override_conflicts"] += 1
+            override_conflicts.append({
+                "file": path.name, "override": override.strip(),
+                "reason": _internal_reason(meta, path),
+            })
+
+        fm_scope = _existing_scope(meta)
+        if fm_scope is not None:
+            counts["existing_scope"] += 1
+            existing["by_value"][fm_scope] = existing["by_value"].get(fm_scope, 0) + 1
+            existing["by_source"][source] = existing["by_source"].get(source, 0) + 1
+            existing["files"].append({"file": path.name, "scope": fm_scope, "source": source})
+            other = None
+            if source in ("path", "manual"):
+                other = (scope, source)
+            elif rules_internal:
+                other = ("internal", "rules")
+            if other is not None and fm_scope in file_tags.SCOPES and other[0] != fm_scope:
+                counts["conflicts"] += 1
+                conflicts.append({
+                    "file": path.name, "frontmatter_scope": fm_scope,
+                    "other_scope": other[0], "other_source": other[1],
+                })
+            continue
+
+        if is_personal_path:
+            continue
+        if rules_internal:
+            if override_vs_rules:
+                continue  # Brad decides; never stamped
+            row = {"file": path.name, "reason": _internal_reason(meta, path)}
+            if has_block:
+                counts["proposed_internal"] += 1
+                proposed.append(row)
+                paths[path.name] = path
+            else:
+                counts["internal_no_block"] += 1
+                internal_no_block.append(row)
+        elif _is_workstream_internal(meta):
+            counts["review_workstream_internal"] += 1
+            review.append({"file": path.name})
+
+    if apply:
+        for row in proposed:
+            path = paths[row["file"]]
+            try:
+                text = path.read_text(encoding="utf-8")
+                if _existing_scope(frontmatter.parse(text)[0]) is not None:
+                    continue
+                new_text = frontmatter.set_fields(text, scope="internal", scope_source="rules")
+                if new_text == text or not new_text.strip():
+                    raise ValueError("scope stamp produced no usable change; refusing to write")
+                write_text(path, new_text)
+                counts["stamped"] += 1
+            except Exception as e:
+                counts["errors"] += 1
+                errors.append({"file": row["file"], "error": f"{type(e).__name__}: {e}"})
+
+    return {
+        "mode": "apply" if apply else "dry-run",
+        "report": "scope",
+        "counts": counts,
+        "resolved_by_scope": resolved_by_scope,
+        "scope_internal": proposed,
+        "scope_internal_no_block": internal_no_block,
+        "review_workstream_internal": review,
+        "existing_scope": existing,
+        "conflicts": conflicts,
+        "override_conflicts": override_conflicts,
+        "errors": errors,
+    }
+
+
+def format_scope_report(r: dict) -> str:
+    c = r["counts"]
+    stamped = "stamped" if r["mode"] == "apply" else "would stamp"
+    lines = [f"SCOPE REPORT ({r['mode'].upper()})", ""]
+
+    lines.append(f"(A) PROPOSED scope: internal via rules ({len(r['scope_internal'])}) - {stamped}")
+    lines += [f"  [{x['reason']}] {x['file']}" for x in r["scope_internal"]]
+    if r["scope_internal_no_block"]:
+        lines.append(f"  internal by rules but NO frontmatter block - skipped ({len(r['scope_internal_no_block'])}):")
+        lines += [f"  [{x['reason']}] {x['file']}" for x in r["scope_internal_no_block"]]
+
+    lines += ["", f"(B) REVIEW LIST - workstream: internal, matched no rule ({len(r['review_workstream_internal'])}); "
+                  "NOT auto-internal, never stamped"]
+    lines += [f"  {x['file']}" for x in r["review_workstream_internal"]]
+
+    ex = r["existing_scope"]
+    lines += ["", f"(C) EXISTING scope in frontmatter ({c['existing_scope']})"]
+    lines.append("  by value:  " + (", ".join(f"{k}={v}" for k, v in sorted(ex["by_value"].items())) or "none"))
+    lines.append("  by source: " + (", ".join(f"{k}={v}" for k, v in sorted(ex["by_source"].items())) or "none"))
+
+    lines += ["", f"(D) CONFLICTS - frontmatter scope vs manual/path/rules ({len(r['conflicts'])}); never stamped"]
+    lines += [
+        f"  {x['file']}: frontmatter={x['frontmatter_scope']} vs {x['other_source']}={x['other_scope']}"
+        for x in r["conflicts"]
+    ]
+
+    lines += ["", f"OVERRIDE-VS-RULES CONFLICTS ({len(r['override_conflicts'])}) - manual program override says "
+                  "Siemens-side, rules say internal; would drop from the Daily Pulse; not stamped"]
+    lines += [f"  {x['file']}: override={x['override']} vs rules={x['reason']}" for x in r["override_conflicts"]]
+
+    lines += [
+        "", "(E) TOTALS",
+        f"  analyses scanned:                {c['scanned']}",
+        f"  _Personal (path):                {c['personal_path']}",
+        f"  proposed internal:               {c['proposed_internal']}",
+        f"  internal but no block:           {c['internal_no_block']}",
+        f"  review list:                     {c['review_workstream_internal']}",
+        f"  existing scope:                  {c['existing_scope']}",
+        f"  conflicts:                       {c['conflicts']}",
+        f"  override-vs-rules conflicts:     {c['override_conflicts']}",
+        f"  stamped:                         {c['stamped']}",
+        f"  errors:                          {c['errors']}",
+        "  resolved scope today:            "
+        + (", ".join(f"{k}={v}" for k, v in sorted(r["resolved_by_scope"].items())) or "none"),
+    ]
+    if r["errors"]:
+        lines += ["", f"ERRORS ({len(r['errors'])})"]
+        lines += [f"  {e['file']}: {e['error']}" for e in r["errors"]]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Backfill identity frontmatter into existing analyses.")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="report only (the default)")
     mode.add_argument("--apply", action="store_true", help="write stamped files in place")
     ap.add_argument("--json", metavar="PATH", help="also write the full report as JSON")
+    ap.add_argument(
+        "--scope-report", action="store_true",
+        help="rules-only scope report; with --apply stamps scope: internal on section (A) only",
+    )
     args = ap.parse_args(argv)
 
-    if not CONFIG.manifest_path.exists():
+    if not args.scope_report and not CONFIG.manifest_path.exists():
         print(f"Manifest not found: {CONFIG.manifest_path}", file=sys.stderr)
         return 1
     if not CONFIG.analyzed_path.is_dir():
@@ -315,8 +540,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    report = build_report(apply=args.apply)
-    print(format_report(report))
+    if args.scope_report:
+        report = build_scope_report(apply=args.apply)
+        print(format_scope_report(report))
+    else:
+        report = build_report(apply=args.apply)
+        print(format_report(report))
     if args.json:
         out = Path(args.json)
         out.parent.mkdir(parents=True, exist_ok=True)

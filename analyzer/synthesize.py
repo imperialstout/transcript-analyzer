@@ -40,7 +40,9 @@ from pathlib import Path
 from . import brief_state
 from . import claude_cli
 from . import file_tags
+from . import frontmatter
 from . import manifest as manifest_mod
+from . import period
 from . import prompts as prompts_mod
 from .config import CONFIG, model_for
 from .filesystem import write_text
@@ -161,6 +163,53 @@ def _meeting_date(path: Path) -> date | None:
     return _date_from_frontmatter(path) or _date_from_filename(path.name)
 
 
+def _head_meta(path: Path) -> dict:
+    """Parsed frontmatter from the head of the file ({} if none/unreadable)."""
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            head = fh.read(2048)
+    except OSError:
+        return {}
+    return frontmatter.parse(head)[0]
+
+
+def _period(path: Path) -> tuple[date, date] | None:
+    """Covered (start, end) for an analysis file; (meeting_date, meeting_date) without period_*.
+
+    Only period_* is taken from the parsed header: the single-day fallback is
+    exactly `_meeting_date`, so files without a range select as they always did.
+    """
+    meta = _head_meta(path)
+    fm = {k: meta.get(k) for k in ("period_start", "period_end")}
+    return period.period_of(fm, _meeting_date(path))
+
+
+def _is_range(path: Path) -> bool:
+    rng = _period(path)
+    return bool(rng and rng[0] < rng[1])
+
+
+def _weekly_window(anchor: date, week: str = "current") -> tuple[date, date, date]:
+    """(monday, window_end, week_end) for the ISO week containing the anchor.
+
+    The window runs Monday through min(week_end, anchor); "last" shifts back 7 days.
+    """
+    monday = anchor - timedelta(days=anchor.weekday())
+    if week == "last":
+        monday = monday - timedelta(weeks=1)
+    week_end = monday + timedelta(days=6)
+    return monday, min(week_end, anchor), week_end
+
+
+def _months_between(start: date, end: date) -> list[str]:
+    months = []
+    y, m = start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        months.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return months
+
+
 # Leading ISO run-stamp every filed output carries: "YYYY-MM-DDTHH-MM-SS - ...".
 # Used to scope incremental career synthesis to "everything filed since the last
 # career review" — robust to back-dated meetings (their *filed* stamp is recent
@@ -220,29 +269,38 @@ def _files_for_mode(
     ``file_tags.TagStoreUnreadable`` rather than lose a manual ``personal`` tag.
     """
     anchor = target_date or date.today()
+    window = None  # weekly: (monday, window_end); a file qualifies when its period overlaps it
+    lookahead: set[str] = set()  # weekly archive months scanned for range files only
     if mode == "career":
         target_dates = None  # no window
+        archive_months = None
     elif mode == "daily":
         target_dates = {anchor}
+        archive_months = [f"{anchor.year:04d}-{anchor.month:02d}"]
     else:
-        # ISO week containing the anchor: Monday through anchor; "last" shifts back 7 days
-        monday = anchor - timedelta(days=anchor.weekday())
-        if week == "last":
-            monday = monday - timedelta(weeks=1)
-        week_end = monday + timedelta(days=6)
-        target_dates = {monday + timedelta(days=i) for i in range(7) if monday + timedelta(days=i) <= min(week_end, anchor)}
+        monday, window_end, week_end = _weekly_window(anchor, week)
+        target_dates = None
+        window = (monday, window_end)
+        archive_months = _months_between(monday, window_end)
+        # A range is archived under its END month, which can be well after the
+        # week (a canvas covering Nov 28–Dec 3 lands in 2026-12), so look ahead
+        # by the longest span a range may have. Single-day files found there are
+        # misfiled archives today's selection never saw; keep ignoring them.
+        lookahead = set(
+            _months_between(monday, week_end + timedelta(days=period.MAX_SPAN_DAYS))
+        ) - set(archive_months)
+        archive_months += sorted(lookahead)
 
     # Determine which archive month folders to also scan
     archive_root = analyzed_path / "_Archive"
     if root_only:
         # catch-up: the un-archived backlog lives only in the Analyzed/ root.
         scan_dirs = [analyzed_path]
-    elif target_dates is None:
+    elif archive_months is None:
         # career mode: scan all archive subdirs
         extra_dirs = sorted(archive_root.iterdir()) if archive_root.is_dir() else []
         scan_dirs = [analyzed_path] + [d for d in extra_dirs if d.is_dir()]
     else:
-        archive_months = {f"{d.year:04d}-{d.month:02d}" for d in target_dates}
         scan_dirs = [analyzed_path] + [
             archive_root / m for m in archive_months
             if (archive_root / m).is_dir()
@@ -266,6 +324,12 @@ def _files_for_mode(
             if target_dates is not None:
                 d = _meeting_date(f)
                 if not (d and d in target_dates):
+                    continue
+            if window is not None:
+                rng = _period(f)
+                if not (rng and period.overlaps(rng, window)):
+                    continue
+                if scan_dir.parent == archive_root and scan_dir.name in lookahead and rng[0] == rng[1]:
                     continue
             if _in_scope(f):
                 found.append(f)
@@ -359,8 +423,55 @@ _GAP_SOFT_THRESHOLD = 5   # days: soft advisory (suggest catch-up + Slack)
 _GAP_HARD_THRESHOLD = 14  # days: strong advisory (full re-entry checklist)
 
 
-def _print_gap_advisory(gap_days: int, anchor_date: date, prior_daily: Path | None) -> None:
-    """Print a gap advisory when enough time has passed since the last daily pulse."""
+def _slack_covered_days(analyzed_path: Path) -> set[date]:
+    """Every day covered by a Slack summary in the Analyzed/ root or _Archive/."""
+    archive_root = analyzed_path / "_Archive"
+    candidates = [f for f in analyzed_path.iterdir() if f.is_file()]
+    if archive_root.is_dir():
+        candidates += [f for f in archive_root.rglob("*") if f.is_file()]
+    days: set[date] = set()
+    for f in candidates:
+        if "[ANALYZED]" not in f.name or not period.is_slack_summary(f.name):
+            continue
+        rng = _period(f)
+        if rng:
+            days.update(rng[0] + timedelta(days=i) for i in range((rng[1] - rng[0]).days + 1))
+    return days
+
+
+def _slack_request_span(
+    gap_start: date, gap_end: date, analyzed_path: Path | None
+) -> tuple[date, date] | None:
+    """The span to request a Slack summary for, or None if Slack already covers the gap.
+
+    Untouched (gap_start, gap_end) unless some Slack summary covers a workday in it.
+    """
+    if analyzed_path is None:
+        return gap_start, gap_end
+    workdays = [
+        d for i in range((gap_end - gap_start).days + 1)
+        if (d := gap_start + timedelta(days=i)).weekday() < 5
+    ]
+    covered = _slack_covered_days(analyzed_path)
+    if not covered.intersection(workdays):
+        return gap_start, gap_end
+    uncovered = [d for d in workdays if d not in covered]
+    if not uncovered:
+        return None
+    return uncovered[0], uncovered[-1]
+
+
+def _print_gap_advisory(
+    gap_days: int,
+    anchor_date: date,
+    prior_daily: Path | None,
+    analyzed_path: Path | None = None,
+) -> None:
+    """Print a gap advisory when enough time has passed since the last daily pulse.
+
+    With ``analyzed_path``, existing Slack summaries narrow (or drop) the
+    "request a Slack summary" suggestion to the workdays they don't cover.
+    """
     if gap_days < _GAP_SOFT_THRESHOLD:
         return
 
@@ -369,11 +480,14 @@ def _print_gap_advisory(gap_days: int, anchor_date: date, prior_daily: Path | No
         d = _date_from_filename(prior_daily.name)
         prior_date_str = d.isoformat() if d else prior_daily.name
 
-    gap_start = (anchor_date - timedelta(days=gap_days)).isoformat()
-    gap_end = anchor_date.isoformat()
+    span = _slack_request_span(anchor_date - timedelta(days=gap_days), anchor_date, analyzed_path)
     catchup_since = (anchor_date - timedelta(days=gap_days - 1)).isoformat()
 
     if gap_days >= _GAP_HARD_THRESHOLD:
+        slack_step = [
+            f"  3. Request a Slack summary for {span[0].isoformat()} through {span[1].isoformat()} to capture",
+            f"     asynchronous decisions and updates made during your absence.",
+        ] if span else []
         lines = [
             f"",
             f"ADVISORY: Last daily pulse was {gap_days} days ago ({prior_date_str}) — significant gap.",
@@ -382,13 +496,16 @@ def _print_gap_advisory(gap_days: int, anchor_date: date, prior_daily: Path | No
             f"     then run:  python -m analyzer",
             f"  2. Run catch-up to emit one daily pulse per missed day:",
             f"       python -m analyzer synthesize --mode catch-up --since {catchup_since}",
-            f"  3. Request a Slack summary for {gap_start} through {gap_end} to capture",
-            f"     asynchronous decisions and updates made during your absence.",
-            f"  4. Then re-run this synthesis.",
+            *slack_step,
+            f"  {4 if span else 3}. Then re-run this synthesis.",
             f"Continuing anyway — ctrl-C to abort.",
             f"",
         ]
     else:
+        slack_step = [
+            f"  3. For Slack coverage of the gap, request a summary for "
+            f"{span[0].isoformat()} through {span[1].isoformat()}.",
+        ] if span else []
         lines = [
             f"",
             f"ADVISORY: Last daily pulse was {gap_days} days ago ({prior_date_str}).",
@@ -397,7 +514,7 @@ def _print_gap_advisory(gap_days: int, anchor_date: date, prior_daily: Path | No
             f"  1. catch-up mode to generate pulses for the missed days:",
             f"       python -m analyzer synthesize --mode catch-up --since {catchup_since}",
             f"  2. Then re-run today's daily.",
-            f"  3. For Slack coverage of the gap, request a summary for {gap_start} through {gap_end}.",
+            *slack_step,
             f"Continuing with current context...",
             f"",
         ]
@@ -445,6 +562,21 @@ _PRACTICE_RULE = (
 )
 
 
+_RANGE_RULE = (
+    "Files marked [RANGE SUMMARY — covers …] are Slack summaries spanning several "
+    "days, not a single meeting. Treat their items as happening somewhere in the "
+    "covered range, not on the file's date; don't count an item twice when a "
+    "single-day analysis in the bundle already reports it."
+)
+
+
+def _range_marker(f: Path) -> str:
+    rng = _period(f)
+    if rng and rng[0] < rng[1]:
+        return f"[RANGE SUMMARY — covers {period.format_range(*rng)}]\n"
+    return ""
+
+
 def _is_practice_one_on_one(f: Path) -> bool:
     if _TAYO_RE.search(f.name):
         return True
@@ -463,7 +595,7 @@ def _is_practice_one_on_one(f: Path) -> bool:
 
 def _file_block(f: Path) -> str:
     """One file rendered as a bundle section (header + body)."""
-    marker = f"{_PRACTICE_MARKER}\n" if _is_practice_one_on_one(f) else ""
+    marker = _range_marker(f) + (f"{_PRACTICE_MARKER}\n" if _is_practice_one_on_one(f) else "")
     return f"=== ANALYSIS FILE: {f.name} ===\n{marker}\n{f.read_text(encoding='utf-8')}"
 
 
@@ -541,6 +673,8 @@ def _digest_batches(files: list[Path], system: str, model: str) -> str:
         "decisions, risks, commitments, and political signals with full attribution. "
         + _PRACTICE_RULE
     )
+    if any(_is_range(f) for f in files):
+        digest_system += " " + _RANGE_RULE
     digests = []
     for i, batch in enumerate(batches, 1):
         batch_bundle = "\n\n---\n\n".join(_file_block(f) for f in batch)
@@ -724,7 +858,7 @@ def run(
     # context before accepting a synthesis with a large continuity hole.
     if mode in ("daily", "catch-up"):
         prior_daily = next((p for p in priors if "[DAILY PULSE]" in p.name), None)
-        _print_gap_advisory(gap_days, anchor_date, prior_daily)
+        _print_gap_advisory(gap_days, anchor_date, prior_daily, analyzed_path=analyzed_path)
 
     print(f"Found {len(files)} file(s) for {mode} synthesis:")
     for f in files:
@@ -757,6 +891,9 @@ def run(
     if rolodex:
         system_parts.append(f"=== PEOPLE ROLODEX ===\n{rolodex}")
     system_parts.append(f"=== SYNTHESIS INSTRUCTIONS ===\n{prompt_body}\n\n{_PRACTICE_RULE}")
+    # Only when a range is bundled, so runs without one keep a byte-identical prefix.
+    if any(_is_range(f) for f in files):
+        system_parts.append(_RANGE_RULE)
     system = "\n\n".join(system_parts)
 
     # Daily/weekly pulses are cheap recaps → Sonnet. Career trajectory is
@@ -849,9 +986,21 @@ def run(
         print(f"All done. {len(files)} analysis file(s) reviewed (kept in place — not archived).")
         return 0
 
-    # Archive input files after successful write (daily/weekly only)
+    # Archive input files after successful write (daily/weekly only). A weekly
+    # never archives a range that ends after its window: that file still belongs
+    # to its end-day daily/catch-up, which only scans the root.
+    to_archive = files
+    if mode == "weekly":
+        _, window_end, _ = _weekly_window(anchor_date, week)
+        to_archive = []
+        for f in files:
+            rng = _period(f)
+            if rng and rng[1] > window_end:
+                print(f"  kept in place (range ends {rng[1].isoformat()}, after this week's window) → {f.name}")
+            else:
+                to_archive.append(f)
     try:
-        _archive(files, analyzed_path)
+        _archive(to_archive, analyzed_path)
     except Exception as e:
         print(
             f"WARNING: archive step failed ({type(e).__name__}: {e}); "
@@ -860,7 +1009,7 @@ def run(
         )
         return 2
 
-    print(f"All done. {len(files)} file(s) archived.")
+    print(f"All done. {len(to_archive)} file(s) archived.")
     return 0
 
 

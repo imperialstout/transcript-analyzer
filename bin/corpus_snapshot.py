@@ -28,7 +28,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analyzer import file_tags, program_pulse, synthesize, timecard  # noqa: E402
+from analyzer import file_tags, frontmatter, program_pulse, synthesize, timecard  # noqa: E402
 from analyzer.config import CONFIG  # noqa: E402
 
 CACHE_DIR = Path("~/.cache/transcript-analyzer").expanduser()
@@ -48,7 +48,14 @@ FIELDS = (
     "in_career",
     "scope",
     "scope_source",
+    "period_start",
+    "period_end",
+    "period_source",
 )
+
+# Fields recorded after older snapshots were taken whose absence means "no value":
+# a missing key compares as None, so only files that really carry one show a change.
+_ABSENT_IS_NONE = frozenset({"period_start", "period_end", "period_source"})
 
 
 def snapshot_path(label: str) -> Path:
@@ -66,6 +73,21 @@ def _frontmatter_meeting_date(path: Path) -> str | None:
         if line.startswith("meeting_date:"):
             return line.split(":", 1)[1].strip()
     return None
+
+
+def _period_fields(path: Path) -> dict[str, str | None]:
+    """Raw period_* frontmatter values (ISO strings), None when absent."""
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            head = fh.read(2048)
+    except OSError:
+        head = ""
+    meta, _ = frontmatter.parse(head)
+    out = {}
+    for key in ("period_start", "period_end", "period_source"):
+        value = meta.get(key)
+        out[key] = value.isoformat() if hasattr(value, "isoformat") else (None if value is None else str(value))
+    return out
 
 
 def _walk(analyzed: Path) -> list[Path]:
@@ -131,6 +153,7 @@ def build_snapshot(analyzed: Path) -> dict[str, dict]:
             "in_career": f in career,
             "scope": scope,
             "scope_source": scope_source,
+            **_period_fields(f),
         }
     return records
 
@@ -170,7 +193,7 @@ def diff_snapshots(old: dict[str, dict], new: dict[str, dict]) -> dict:
     for key in sorted(set(old) & set(new)):
         deltas = {}
         for f in FIELDS:
-            if f not in old[key] and f in new[key]:
+            if f not in old[key] and f in new[key] and f not in _ABSENT_IS_NONE:
                 fields_added[f] += 1
             elif old[key].get(f) != new[key].get(f):
                 deltas[f] = (old[key].get(f), new[key].get(f))

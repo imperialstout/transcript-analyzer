@@ -24,6 +24,15 @@ an existing scope and never touches review-list or conflict files.
 
     python bin/backfill_frontmatter.py --scope-report            # dry-run report
     python bin/backfill_frontmatter.py --scope-report --apply    # stamp section A
+
+--period-report is READ-ONLY (it refuses --apply): (A) Slack summaries whose
+source filename carries an explicit covered range but whose frontmatter has no
+period_start/period_end yet, (B) model-sourced ranges that need a date check,
+(C) period_* files where meeting_date != period_end, and (D) the existing Daily
+Pulses / Weekly Deltas inside each (A) range plus the weekly re-run commands.
+Skips _Superseded and _Personal.
+
+    python bin/backfill_frontmatter.py --period-report [--json out.json]
 """
 from __future__ import annotations
 
@@ -41,7 +50,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analyzer import file_tags, frontmatter, identity, program_pulse, synthesize  # noqa: E402
+from analyzer import file_tags, frontmatter, identity, period, program_pulse, synthesize  # noqa: E402
 from analyzer import manifest as manifest_mod  # noqa: E402
 from analyzer.config import CONFIG  # noqa: E402
 from analyzer.filesystem import write_text  # noqa: E402
@@ -517,19 +526,172 @@ def format_scope_report(r: dict) -> str:
     return "\n".join(lines)
 
 
+# --- --period-report ------------------------------------------------------------
+
+_SUPERSEDED_DIR = "_Superseded"
+
+
+def _iso(d: date | None) -> str | None:
+    return d.isoformat() if d else None
+
+
+def _range_mondays(rng: tuple[date, date]) -> list[date]:
+    out, m = [], _monday(rng[0])
+    while m <= rng[1]:
+        out.append(m)
+        m += timedelta(days=7)
+    return out
+
+
+def build_period_report(today: date | None = None) -> dict:
+    today = today or date.today()
+    idx = _index_analyses(CONFIG.analyzed_path)
+    daily_idx, weekly_idx = _synthesis_index(idx)
+
+    counts = dict.fromkeys(
+        ("scanned", "unstamped_explicit", "model_ranges", "contract_violations", "errors"), 0,
+    )
+    unstamped: list[dict] = []
+    model: list[dict] = []
+    violations: list[dict] = []
+    impact: list[dict] = []
+    errors: list[dict] = []
+    weeks: dict[date, bool] = {}
+
+    for name, path in sorted(idx.items()):
+        if "[ANALYZED]" not in name or {_SUPERSEDED_DIR, _PERSONAL_DIR} & set(path.parts):
+            continue
+        counts["scanned"] += 1
+        try:
+            meta = frontmatter.parse(path.read_text(encoding="utf-8"))[0]
+        except Exception as e:
+            counts["errors"] += 1
+            errors.append({"file": path.name, "error": f"{type(e).__name__}: {e}"})
+            continue
+
+        meeting = period._as_date(meta.get("meeting_date"))
+        has_period = meta.get("period_start") is not None or meta.get("period_end") is not None
+        source = file_tags._as_str(meta.get("source_file")) or path.name
+
+        if not has_period:
+            rng = period.covered_range(source, today=today) if period.is_slack_summary(source) else None
+            if rng:
+                counts["unstamped_explicit"] += 1
+                unstamped.append({
+                    "file": path.name, "source": source, "period_start": _iso(rng[0]),
+                    "period_end": _iso(rng[1]), "range": period.format_range(*rng),
+                    "meeting_date": _iso(meeting),
+                })
+                mondays = _range_mondays(rng)
+                impact.append({
+                    "file": path.name, "range": period.format_range(*rng),
+                    "daily_pulses": [
+                        n for d, ns in sorted(daily_idx.items()) if rng[0] <= d <= rng[1] for n in ns
+                    ],
+                    "weeklies": [n for m in mondays for n in weekly_idx.get(m, [])],
+                    "weeks": [_iso(m) for m in mondays],
+                })
+                for m in mondays:
+                    weeks[m] = weeks.get(m, False) or bool(weekly_idx.get(m))
+            continue
+
+        rng = period.period_of(meta, None)
+        row = {
+            "file": path.name,
+            "period_start": _iso(period._as_date(meta.get("period_start"))),
+            "period_end": _iso(period._as_date(meta.get("period_end"))),
+            "range": period.format_range(*rng) if rng else None,
+            "meeting_date": _iso(meeting),
+        }
+        if file_tags._as_str(meta.get("period_source")) == "model":
+            counts["model_ranges"] += 1
+            model.append(row)
+        if row["period_end"] is None or row["period_end"] != row["meeting_date"]:
+            counts["contract_violations"] += 1
+            violations.append(row)
+
+    # Weekly windows run Monday..anchor, so the anchor is the week's Sunday.
+    reruns = []
+    for m in sorted(weeks):
+        sunday = (m + timedelta(days=6)).isoformat()
+        reruns.append({
+            "kind": "weekly", "date": sunday, "existing_synthesis": weeks[m],
+            "command": f"python -m analyzer synthesize --mode weekly --date {sunday}",
+        })
+
+    return {
+        "mode": "dry-run",
+        "report": "period",
+        "counts": counts,
+        "unstamped_explicit": unstamped,
+        "model_ranges": model,
+        "contract_violations": violations,
+        "impact": impact,
+        "suggested_reruns": reruns,
+        "errors": errors,
+    }
+
+
+def format_period_report(r: dict) -> str:
+    c = r["counts"]
+    lines = ["PERIOD REPORT (READ-ONLY)", ""]
+
+    lines.append(f"(A) EXPLICIT RANGE IN SOURCE, NO period_* YET ({c['unstamped_explicit']}) - "
+                 "stamped on re-analysis")
+    for x in r["unstamped_explicit"]:
+        lines.append(f"  {x['file']}")
+        lines.append(f"      range {x['period_start']}..{x['period_end']} ({x['range']}); "
+                     f"meeting_date {x['meeting_date']}")
+
+    lines += ["", f"(B) period_source: model - needs date check ({c['model_ranges']})"]
+    for x in r["model_ranges"]:
+        lines.append(f"  {x['file']}")
+        lines.append(f"      range {x['period_start']}..{x['period_end']}; meeting_date {x['meeting_date']}")
+
+    lines += ["", f"(C) CONTRACT VIOLATIONS - meeting_date != period_end ({c['contract_violations']})"]
+    for x in r["contract_violations"]:
+        lines.append(f"  {x['file']}")
+        lines.append(f"      meeting_date {x['meeting_date']} vs period_end {x['period_end']}")
+
+    lines += ["", f"(D) IMPACT of (A) on existing synthesis ({len(r['impact'])})"]
+    for x in r["impact"]:
+        lines.append(f"  {x['file']} ({x['range']})")
+        lines.append("      daily pulses: " + (", ".join(x["daily_pulses"]) or "none"))
+        lines.append("      weeklies:     " + (", ".join(x["weeklies"]) or "none"))
+    if r["suggested_reruns"]:
+        lines += ["", "SUGGESTED WEEKLY RE-RUNS"]
+        for s in r["suggested_reruns"]:
+            note = "existing synthesis affected" if s["existing_synthesis"] else "no existing synthesis"
+            lines.append(f"  {s['command']}    # {note}")
+
+    lines += ["", f"  analyses scanned: {c['scanned']}   errors: {c['errors']}"]
+    if r["errors"]:
+        lines += ["", f"ERRORS ({len(r['errors'])})"]
+        lines += [f"  {e['file']}: {e['error']}" for e in r["errors"]]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Backfill identity frontmatter into existing analyses.")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="report only (the default)")
     mode.add_argument("--apply", action="store_true", help="write stamped files in place")
     ap.add_argument("--json", metavar="PATH", help="also write the full report as JSON")
-    ap.add_argument(
+    report_mode = ap.add_mutually_exclusive_group()
+    report_mode.add_argument(
         "--scope-report", action="store_true",
         help="rules-only scope report; with --apply stamps scope: internal on section (A) only",
     )
+    report_mode.add_argument(
+        "--period-report", action="store_true",
+        help="read-only covered-range (period_*) report; refuses --apply",
+    )
     args = ap.parse_args(argv)
 
-    if not args.scope_report and not CONFIG.manifest_path.exists():
+    if args.period_report and args.apply:
+        print("--period-report is read-only; it never writes. Drop --apply.", file=sys.stderr)
+        return 2
+    if not (args.scope_report or args.period_report) and not CONFIG.manifest_path.exists():
         print(f"Manifest not found: {CONFIG.manifest_path}", file=sys.stderr)
         return 1
     if not CONFIG.analyzed_path.is_dir():
@@ -540,7 +702,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    if args.scope_report:
+    if args.period_report:
+        report = build_period_report()
+        print(format_period_report(report))
+    elif args.scope_report:
         report = build_scope_report(apply=args.apply)
         print(format_scope_report(report))
     else:

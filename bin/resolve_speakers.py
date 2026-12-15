@@ -186,12 +186,12 @@ def run(
             skipped["no_source_key"] += 1
             continue
         aid = file_tags.analysis_id(key)
-        people = meta.get("participants_model") or meta.get("participants")
-        for name in _full_names(people if isinstance(people, list) else []):
-            known.setdefault(_nfc(name).casefold(), name)
         if file_tags.scope_resolution(path, text=text, tags=tags)[0] == "personal":
             skipped["personal"] += 1
             continue
+        people = meta.get("participants_model") or meta.get("participants")
+        for name in _full_names(people if isinstance(people, list) else []):
+            known.setdefault(_nfc(name).casefold(), name)
         day = _as_date(meta.get("meeting_date"))
         if since and (day is None or day < since):
             skipped["before_since"] += 1

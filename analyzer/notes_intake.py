@@ -43,6 +43,7 @@ from . import filing
 from . import frontmatter
 from . import identity
 from . import manifest
+from . import period
 from .config import CONFIG
 
 TXT_REQUIRED_FIELDS = ("meeting_date", "workstream", "meeting_type")
@@ -55,6 +56,15 @@ _MEETING_TYPE_RE = re.compile(
 )
 
 _SCOPE_RE = re.compile(r"^\s*Scope\s*:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
+
+_COVERS_RE = re.compile(
+    r"^\s*Covers\s*:\s*(\d{4}-\d{2}-\d{2})\s*(?:to|through|thru|[–—-])\s*"
+    r"(\d{4}-\d{2}-\d{2})\s*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_COVERS_KEY_RE = re.compile(r"^\s*Covers\s*:", re.MULTILINE | re.IGNORECASE)
+# Same shape period.covered_range accepts, so only ranges it rejected are re-found.
+_FILENAME_ISO_RANGE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})")
 
 _KEY_VALUE_LINE_RE = re.compile(
     r"^\s*([A-Za-z][A-Za-z ]{2,40})\s*:\s*(.+?)\s*$", re.MULTILINE
@@ -307,9 +317,73 @@ def parse_gemini_header(text: str) -> tuple[date | None, str | None]:
     if len(lines) < 2:
         return meeting_date, None
     title = lines[1]
-    if _WORKSTREAM_RE.match(title) or _MEETING_TYPE_RE.match(title):
+    if (
+        _WORKSTREAM_RE.match(title)
+        or _MEETING_TYPE_RE.match(title)
+        or _COVERS_KEY_RE.match(title)
+    ):
         return meeting_date, None
     return meeting_date, title or None
+
+
+def _iso_date(token: str) -> date | None:
+    try:
+        return datetime.strptime(token, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _filename_range(stem: str) -> tuple[date | None, date | None] | None:
+    """Unvalidated (start, end) range in a filename, or None if it names no range."""
+    m = _FILENAME_ISO_RANGE_RE.search(stem)
+    if m:
+        return _iso_date(m.group(1)), _iso_date(m.group(2))
+    m = _FILENAME_DATE_RE.search(stem)
+    if m and m.group("d2"):
+        month, year = m.group("month"), m.group("year")
+        return (
+            _parse_header_date(f"{month} {m.group('d1')}, {year}"),
+            _parse_header_date(f"{month} {m.group('d2')}, {year}"),
+        )
+    return None
+
+
+def _covered_range(
+    src_name: str, body: str, log_name: str, today: date | None = None
+) -> tuple[date, date, str] | None:
+    """(start, end, origin) a summary explicitly covers, or None for a single day.
+
+    Precedence: body `Covers:` line > filename. An unusable range is reported
+    and dropped so the note still files as a single day.
+    """
+    today = today or date.today()
+    m = _COVERS_RE.search(body)
+    if m:
+        start, end, origin = _iso_date(m.group(1)), _iso_date(m.group(2)), "Covers: line"
+    else:
+        if _COVERS_KEY_RE.search(body):
+            print(
+                f"  [notes] {log_name}: ignoring unparseable `Covers:` line "
+                f"(expected `Covers: YYYY-MM-DD to YYYY-MM-DD`)",
+                file=sys.stderr,
+            )
+        rng = period.covered_range(src_name, today=today)
+        if rng:
+            return rng[0], rng[1], "filename"
+        # covered_range drops bad ranges silently; re-find one only to report it.
+        raw = _filename_range(Path(src_name).stem)
+        if raw is None:
+            return None
+        (start, end), origin = raw, "filename"
+    err = "unparseable date" if start is None or end is None else period.validate(start, end, today)
+    if err:
+        print(
+            f"  [notes] {log_name}: ignoring covered range from {origin} ({err}); "
+            f"filing as a single-day note",
+            file=sys.stderr,
+        )
+        return None
+    return start, end, origin
 
 
 def _extract_workstream_meeting_type(
@@ -441,6 +515,22 @@ def _file_summary_body(src: Path, body: str) -> dict | None:
     name = _label(src.name, body) or fs.personal_label(src.name)
     personal_log = name != src.name
     meeting_date, title = parse_gemini_header(body)
+    covered = _covered_range(src.name, body, name)
+    period_fields = {}
+    if covered:
+        start, end, origin = covered
+        if meeting_date is not None and meeting_date != end:
+            print(
+                f"  [notes] {name}: header date {meeting_date} disagrees with covered "
+                f"range end {end} ({origin}); using {end}",
+                file=sys.stderr,
+            )
+        meeting_date = end
+        period_fields = {
+            "period_start": start,
+            "period_end": end,
+            "period_source": "explicit",
+        }
     if meeting_date is None:
         # No date on body line 1 — recover it from the filename.
         meeting_date = _date_from_filename(src.stem)
@@ -497,6 +587,7 @@ def _file_summary_body(src: Path, body: str) -> dict | None:
         meeting_type=meeting_type,
         scope=_body_scope(body),
         source="gemini-summary",
+        **period_fields,
     )
 
     text_for_scope = output_text

@@ -1328,3 +1328,42 @@ class TestRouterPersonalCheck:
         assert src.exists()
         captured = capsys.readouterr()
         assert "Weekly Design Sync" not in captured.out + captured.err
+
+
+# ---------------------------------------------------------------------------
+# Covered-range dating for Slack canvases (period_start / period_end)
+# ---------------------------------------------------------------------------
+
+class TestCoveredRange:
+    CANONICAL = "2026-05-08 Slack Canvas (covers 2026-05-04 to 2026-05-08).md"  # canned model date: 05-04
+    LEGACY = "2026-05-04 to 2026-05-08 Slack Canvas.md"
+
+    def _outputs(self, workcall):
+        out = {}
+        for tag in ("[ANALYZED]", "[SHAREABLE]"):
+            (path,) = workcall.analyzed_files(tag)
+            out[tag] = (path, frontmatter.parse(path.read_text(encoding="utf-8"))[0])
+        return out
+
+    @pytest.mark.parametrize("name", [CANONICAL, LEGACY])
+    def test_canvas_lands_with_period_fields_and_end_date_filename(
+        self, workcall, stub_claude, run_pipeline, capsys, name
+    ):
+        src = workcall.add_transcript(name=name)
+        assert run_pipeline() == 0
+        for tag, (path, meta) in self._outputs(workcall).items():
+            assert path.name.endswith(f" - 2026-05-08 {tag}.txt"), path.name
+            assert str(meta["period_start"]) == "2026-05-04", tag
+            assert str(meta["period_end"]) == "2026-05-08", tag
+            assert meta["period_source"] == "explicit", tag
+            assert str(meta["meeting_date"]) == "2026-05-08", tag
+            assert str(meta["meeting_date_model"]) == "2026-05-04", tag
+            assert meta["source_file"] == src.name, tag
+        assert (workcall.processed / "2026-05" / name).exists()
+        assert "WARNING" in capsys.readouterr().err
+
+    def test_plain_transcript_gets_no_period_fields(self, workcall, stub_claude, run_pipeline):
+        workcall.add_transcript()
+        assert run_pipeline() == 0
+        for tag, (path, meta) in self._outputs(workcall).items():
+            assert not any(k.startswith("period_") for k in meta), tag

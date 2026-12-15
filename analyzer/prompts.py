@@ -125,6 +125,7 @@ Optional fields, include when applicable:
 - `decisions_count`: integer count of decisions captured (0 is valid).
 - `risks_surfaced`: integer count of new or escalated risks.
 - `key_stakeholders_absent`: list of named people whose absence is materially relevant.
+- `period_start` / `period_end`: ISO dates YYYY-MM-DD, only for summaries/canvases that cover more than one day; infer from the content. When a range is given, `meeting_date` is the LAST day (equal to `period_end`).
 
 Example:
 

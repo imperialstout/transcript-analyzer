@@ -69,6 +69,7 @@ def main() -> int:
     #   `python -m analyzer synthesize ...`      → synthesize.main()
     #   `python -m analyzer ui [--port N]`       → ui.main()
     #   `python -m analyzer item close|drop ...` → _item_cmd()
+    #   `python -m analyzer calendar-probe [--days N]` → calendar_reader.probe_main()
     #   `python -m analyzer`                     → main.main()
     if len(sys.argv) > 1 and sys.argv[1] == "synthesize":
         sys.argv = [sys.argv[0]] + sys.argv[2:]  # strip "synthesize" so argparse sees --mode
@@ -79,6 +80,10 @@ def main() -> int:
         sys.argv = [sys.argv[0]] + sys.argv[2:]  # strip "ui" so argparse sees --port
         from .ui import main as ui_main
         return ui_main()
+
+    if len(sys.argv) > 1 and sys.argv[1] == "calendar-probe":
+        from .calendar_reader import probe_main
+        return probe_main(sys.argv[2:])
 
     if len(sys.argv) > 1 and sys.argv[1] == "item":
         return _item_cmd(sys.argv[2:])

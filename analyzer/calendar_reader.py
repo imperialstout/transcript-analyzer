@@ -62,6 +62,15 @@ _BINARY = Path(__file__).parent.parent / "bin" / "calendar_fetch"
 
 
 @dataclass
+class AttendeeDetail:
+    name: str = ""
+    email: str = ""
+    status: str = "unknown"  # accepted | declined | tentative | pending | unknown
+    role: str = ""
+    is_self: bool = False
+
+
+@dataclass
 class CalendarEvent:
     title: str
     start: datetime | None
@@ -76,6 +85,18 @@ class CalendarEvent:
     prep_reason: str = ""
     program_key: str = ""   # matched program key, e.g. "SI-RCA", "DISW-CPQ"
     prep_bullets: list[str] = field(default_factory=list)  # 2-3 bullets from STATUS.md
+    event_id: str = ""
+    organizer: str = ""
+    source: str = ""          # calendar account title (e.g. the Exchange/iCloud account)
+    calendar_type: str = ""
+    attendee_details: list[AttendeeDetail] = field(default_factory=list)
+
+
+@dataclass
+class CalendarFetch:
+    status: str  # ok | denied | no_binary | timeout | error
+    events: list[CalendarEvent] = field(default_factory=list)
+    detail: str = ""
 
 
 def _duration_minutes(ev: CalendarEvent) -> int | None:
@@ -212,36 +233,32 @@ def _parse_iso(s: str) -> datetime | None:
         return None
 
 
-def fetch_range(start: date, end: date, with_prep: bool = False) -> list[CalendarEvent]:
-    """Fetch events for a date range (inclusive) via the Swift EventKit binary.
+_DENIED_MARKER = "CALENDAR_ERROR: denied"
 
-    Args:
-        start: First day of the range (YYYY-MM-DD).
-        end:   Last day of the range (YYYY-MM-DD, inclusive).
-    Returns [] on any failure.
-    """
-    if not _BINARY.exists():
-        return []
 
-    try:
-        result = subprocess.run(
-            [str(_BINARY), "--start", start.isoformat(), "--end", end.isoformat()],
-            capture_output=True, text=True, timeout=30
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return []
+def _attendee_details(r: dict) -> list[AttendeeDetail]:
+    if "attendee_details" in r:
+        return [
+            AttendeeDetail(
+                name=d.get("name") or "",
+                email=d.get("email") or "",
+                status=d.get("status") or "unknown",
+                role=d.get("role") or "",
+                is_self=bool(d.get("is_self", False)),
+            )
+            for d in r["attendee_details"] or []
+            if isinstance(d, dict)
+        ]
+    # Old binary: only display-name strings; an '@' means it is really an email.
+    return [
+        AttendeeDetail(email=a) if "@" in a else AttendeeDetail(name=a)
+        for a in r.get("attendees", []) or []
+    ]
 
-    if result.returncode != 0 or not result.stdout.strip():
-        return []
 
-    try:
-        raw_events = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return []
-
-    events: list[CalendarEvent] = []
-    for r in raw_events:
-        ev = CalendarEvent(
+def _build_events(raw_events: list) -> list[CalendarEvent]:
+    return [
+        CalendarEvent(
             title=r.get("title", ""),
             start=_parse_iso(r.get("start_iso", "")),
             end=_parse_iso(r.get("end_iso", "")),
@@ -251,10 +268,66 @@ def fetch_range(start: date, end: date, with_prep: bool = False) -> list[Calenda
             all_day=bool(r.get("all_day", False)),
             attendees=r.get("attendees", []),
             location=r.get("location", ""),
+            event_id=r.get("event_id") or "",
+            organizer=r.get("organizer") or "",
+            source=r.get("source") or "",
+            calendar_type=r.get("calendar_type") or "",
+            attendee_details=_attendee_details(r),
         )
-        events.append(ev)
+        for r in raw_events
+    ]
 
-    events = [ev for ev in events if not _is_noise(ev)]
+
+def fetch_events(start: date, end: date) -> CalendarFetch:
+    """Raw, unfiltered event lookup that says why it came back empty.
+
+    Drops only all-day events: no noise filtering, no prep flags, so short
+    syncs and holds stay visible to callers that match on them.
+    """
+    if not _BINARY.exists():
+        return CalendarFetch("no_binary", detail="bin/calendar_fetch not found")
+
+    try:
+        result = subprocess.run(
+            [str(_BINARY), "--start", start.isoformat(), "--end", end.isoformat()],
+            capture_output=True, text=True, timeout=30
+        )
+    except subprocess.TimeoutExpired:
+        return CalendarFetch("timeout", detail="calendar_fetch exceeded 30s")
+    except (FileNotFoundError, OSError) as exc:
+        return CalendarFetch("no_binary", detail=str(exc))
+
+    if _DENIED_MARKER in (result.stderr or "") or _DENIED_MARKER in (result.stdout or ""):
+        return CalendarFetch("denied", detail="calendar access not granted")
+    if result.returncode != 0:
+        return CalendarFetch("error", detail=f"exit {result.returncode}")
+    if not result.stdout.strip():
+        return CalendarFetch("error", detail="empty output")
+
+    try:
+        raw_events = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return CalendarFetch("error", detail=f"bad JSON: {exc.msg}")
+    if not isinstance(raw_events, list):
+        return CalendarFetch("error", detail="unexpected JSON shape")
+
+    events = [ev for ev in _build_events(raw_events) if not ev.all_day]
+    return CalendarFetch("ok", events=events)
+
+
+def fetch_range(start: date, end: date, with_prep: bool = False) -> list[CalendarEvent]:
+    """Fetch events for a date range (inclusive) via the Swift EventKit binary.
+
+    Args:
+        start: First day of the range (YYYY-MM-DD).
+        end:   Last day of the range (YYYY-MM-DD, inclusive).
+    Returns [] on any failure.
+    """
+    fetched = fetch_events(start, end)
+    if fetched.status != "ok":
+        return []
+
+    events = [ev for ev in fetched.events if not _is_noise(ev)]
     events = [_flag_prep_worthy(ev) for ev in events]
 
     for ev in events:
@@ -353,3 +426,27 @@ def format_for_brief(events: list[CalendarEvent]) -> str:
 def calendar_block(with_prep: bool = False) -> str:
     """Top-level convenience: fetch + format. Returns '' if nothing to show."""
     return format_for_brief(fetch_today(with_prep=with_prep))
+
+
+def probe_main(argv: list[str]) -> int:
+    """`python -m analyzer calendar-probe [--days N]` — aggregates only, no titles/names."""
+    import argparse
+    from collections import Counter
+    from datetime import timedelta
+
+    ap = argparse.ArgumentParser(prog="analyzer calendar-probe")
+    ap.add_argument("--days", type=int, default=1)
+    args = ap.parse_args(argv)
+
+    today = date.today()
+    start, end = today - timedelta(days=args.days), today + timedelta(days=args.days)
+    fetched = fetch_events(start, end)
+    print(f"range: {start.isoformat()} to {end.isoformat()}")
+    print(f"status: {fetched.status}")
+    if fetched.detail:
+        print(f"detail: {fetched.detail}")
+    print(f"events: {len(fetched.events)}")
+    counts = Counter((e.calendar, e.source, e.calendar_type) for e in fetched.events)
+    for (cal, src, typ), n in sorted(counts.items()):
+        print(f"  calendar={cal!r} source={src!r} type={typ!r}: {n}")
+    return 0 if fetched.status == "ok" else 1

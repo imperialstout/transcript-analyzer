@@ -13,6 +13,7 @@ Order of operations (quarantine), chosen so a failure midway is never a leak:
    already quarantined), so a failed move never loses the redacted copy alone.
 4. move the raw source into ``<_Processed root>/_Personal/<same subdir>``.
 5. drop open brief-state items sourced from it; remove matching legacy alerts.
+6. drop its rows from the /speakers review queue (best-effort).
 
 Synthesis artifacts that may quote it are only listed, never edited.
 """
@@ -24,7 +25,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import brief_state, file_tags, filesystem
+from . import brief_state, file_tags, filesystem, speaker_queue
 from .config import CONFIG
 from .filesystem import PERSONAL_DIR, SUPERSEDED_DIR
 from .filing import shareable_filename
@@ -325,4 +326,9 @@ def apply(p: Plan) -> Result:
             r.done.append(f"{len(current) - len(kept)} alert(s) removed")
         except Exception as e:
             r.failed.append(f"alerts ({_err(e)})")
+    n = speaker_queue.drop(p.aid)
+    if n is None:
+        r.failed.append("speaker-review queue unreadable; its items were not dropped")
+    elif n:
+        r.done.append(f"{n} speaker-review item(s) dropped")
     return r

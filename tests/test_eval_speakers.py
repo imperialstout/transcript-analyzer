@@ -94,3 +94,33 @@ def test_score_cli_rejects_bad_sheet(tmp_path):
     bad.write_text("{}", encoding="utf-8")
     assert ev.main(["--score", str(bad)]) == 2
     assert ev.main(["--score", str(tmp_path / "missing.json")]) == 2
+
+
+def test_score_accepts_speaker_queue_dict(workcall, tmp_path, capsys):
+    items = [dict(item("right"), id=f"a{n}") for n in range(30)]
+    items += [dict(item("wrong"), kind="manual", source=None),             # manual rows never count
+              dict(item("wrong", source="manual"), kind="proposal")]       # nor non-calendar sources
+    queue = tmp_path / "q.json"
+    queue.write_text(json.dumps({"version": 1, "scanned_at": "x", "items": items}), encoding="utf-8")
+    assert ev.main(["--score", str(queue)]) == 0
+    out = capsys.readouterr().out
+    assert "PASS" in out and "30 of 30" in out
+
+
+def test_score_queue_counts_first_decided_per_label_and_skips_personal(workcall, tmp_path, capsys):
+    items = [dict(item("right"), id=f"a{n}", kind="proposal") for n in range(30)]
+    items.append(dict(item("wrong"), id="a0", kind="proposal"))            # a re-proposal of a decided label
+    items.append(dict(item("wrong"), id="pp", kind="proposal"))            # personal-scope analysis
+    workcall.config.file_tags_path.write_text(json.dumps({"pp": {"scope": "personal"}}), encoding="utf-8")
+    queue = tmp_path / "q.json"
+    queue.write_text(json.dumps({"version": 1, "scanned_at": "x", "items": items}), encoding="utf-8")
+    assert ev.main(["--score", str(queue)]) == 0
+    out = capsys.readouterr().out
+    assert "30 of 30" in out and "wrong=0" in out and "PASS" in out
+
+
+def test_score_queue_refuses_when_sidecar_unreadable(workcall, tmp_path, capsys):
+    workcall.config.file_tags_path.write_text("{bad", encoding="utf-8")
+    queue = tmp_path / "q.json"
+    queue.write_text(json.dumps({"version": 1, "items": [dict(item("right"), kind="proposal")]}), encoding="utf-8")
+    assert ev.main(["--score", str(queue)]) == 2

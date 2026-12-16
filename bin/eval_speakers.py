@@ -11,7 +11,7 @@ resolver would auto-resolve.
         resolved, and the label's own transcript snippets. Fill in each item's
         "verdict": "right" | "wrong" | "unsure".
 
-    python bin/eval_speakers.py --score FILE
+    python bin/eval_speakers.py --score FILE      # a filled sheet or the /speakers queue file
         Score the filled sheet against the gate: >= 30 judged auto-resolved
         labels, precision >= 95%, and 0 wrong among calendar-2p labels.
         "unsure" and unjudged items count against precision.
@@ -127,8 +127,16 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError):
             print("cannot read review sheet", file=sys.stderr)
             return 2
-        if not isinstance(items, list):
-            print("review sheet must be a JSON list", file=sys.stderr)
+        if isinstance(items, dict) and isinstance(items.get("items"), list):
+            # /speakers queue file: same evidence filter as the page (personal scope excluded).
+            from analyzer import speaker_queue
+            kept, err = speaker_queue.countable(items)
+            if err:
+                print(err, file=sys.stderr)
+                return 2
+            items = speaker_queue.gate_items(kept)
+        elif not isinstance(items, list):
+            print("review sheet must be a JSON list or a speaker-queue object", file=sys.stderr)
             return 2
         print(format_score(score(items)))
         return 0

@@ -157,13 +157,33 @@ def _email_local(detail) -> str:
     return ""
 
 
+_WORD = r"[^\W\d_]+(?:['\u2019\-][^\W\d_]+)*"
+_LAST_FIRST = re.compile(rf"^({_WORD}(?: {_WORD}){{0,2}}), ({_WORD}(?: {_WORD}){{0,2}})$")
+
+
+def _fold(s) -> str:
+    """Case/accent/apostrophe/hyphen/period-insensitive key for matching a known spelling."""
+    decomposed = unicodedata.normalize("NFKD", str(s or ""))
+    kept = "".join(c for c in decomposed if not unicodedata.combining(c) and c not in "'\u2019\u2018`-.")
+    return " ".join(kept.casefold().split())
+
+
+def _canonical(display: str) -> str:
+    """'Last, First [Middle]' -> 'First [Middle] Last'; anything else is returned unchanged."""
+    m = _LAST_FIRST.match(" ".join(display.split()))
+    return f"{m.group(2)} {m.group(1)}" if m else display
+
+
 def attendee_name(detail, known_names):
     """(name | None, confident); a raw email is never returned as a name."""
+    known = {_nk(k): k for k in known_names or [] if k}
+    folded = {_fold(k): k for k in known_names or [] if k}
+
     display = (detail.name or "").strip()
     if " " in display and "@" not in display:
-        return display, True
+        name = _canonical(display)
+        return folded.get(_fold(name), name), True
 
-    known = {_nk(k): k for k in known_names or [] if k}
     local = _email_local(detail)
     if not local:
         return None, False
@@ -171,8 +191,8 @@ def attendee_name(detail, known_names):
     parts = [p for p in local.split(".") if p]
     if len(parts) >= 2 and len(parts[0]) >= 2 and all(re.fullmatch(r"[^\W\d_]+(?:['\-][^\W\d_]+)*", p) for p in (parts[0], parts[-1])):
         derived = f"{_title(parts[0])} {_title(parts[-1])}"
-        if _nk(derived) in known:
-            return known[_nk(derived)], True
+        if _fold(derived) in folded:
+            return folded[_fold(derived)], True
         return derived, False
 
     squashed = _nk(local.replace(".", ""))

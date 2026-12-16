@@ -197,6 +197,7 @@ _MODE_LABELS = {
     "timecard": "Weekly Timecard compilation",
     "program-pulse": "Program Pulse sweep",
     "analysis": "transcript analysis",
+    "speakers-scan": "speaker review scan",
 }
 
 
@@ -669,6 +670,7 @@ _PAGE_TITLES = {
     "home": "Files — Transcript Analyzer",
     "scope-confirm": "Confirm scope change — Transcript Analyzer",
     "prep": "Meeting Prep — Transcript Analyzer",
+    "speakers": "Speakers — Transcript Analyzer",
     "slack-paste": "Slack Paste — Transcript Analyzer",
     "slack-confirm": "Confirm Slack replace — Transcript Analyzer",
     "run": "Run — Transcript Analyzer",
@@ -1462,6 +1464,7 @@ _HTML = """\
     <a href="/brief-state" class="{{ 'active' if page == 'brief-state' else '' }}">Brief State{% if pending_act_count %}<span class="ta-nav-badge" aria-label="{{ pending_act_count }} pending">{{ pending_act_count }}</span>{% endif %}</a>
     <a href="/files" class="{{ 'active' if page == 'home' else '' }}">Analyzed Files</a>
     <a href="/prep" class="{{ 'active' if page == 'prep' else '' }}">Meeting Prep</a>
+    <a href="/speakers" class="{{ 'active' if page == 'speakers' else '' }}">Speakers{% if speakers_open_count %}<span class="ta-nav-badge" aria-label="{{ speakers_open_count }} to review">{{ speakers_open_count }}</span>{% endif %}</a>
     <a href="/slack-paste" class="{{ 'active' if page == 'slack-paste' else '' }}">Slack Paste</a>
     <a href="/run" class="{{ 'active' if page == 'run' else '' }}">Run</a>
     <a href="/settings" class="{{ 'active' if page == 'settings' else '' }}">Settings</a>
@@ -3203,6 +3206,136 @@ _SLACK_PASTE_BODY = """\
 </script>
 """
 
+_SPEAKERS_BODY = """\
+{% if flash %}<div class="ta-flash ta-flash-{{ flash_type }}" role="{{ 'alert' if flash_type == 'err' else 'status' }}">{{ flash }}</div>{% endif %}
+{% if hidden_reason %}<div class="ta-flash ta-flash-err" role="alert">{{ hidden_reason }}</div>{% endif %}
+
+<div class="ta-card">
+  <h2>Speaker review</h2>
+  <p class="ta-muted" style="font-size:12px;margin:0 0 12px">
+    {% if scanned_at %}Last scanned {{ scanned_at }}.{% else %}Never scanned.{% endif %}
+    {% if not total_items %}Run a scan to propose names for "Speaker N" labels from your calendar; nothing is written until you mark a proposal Right or assign a name.{% endif %}
+  </p>
+  <form method="post" action="/speakers/scan" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+    <div class="ta-field" style="margin:0">
+      <label for="sp-since">Since</label>
+      <input type="date" id="sp-since" name="since" value="{{ default_since }}">
+    </div>
+    <label style="font-size:12px"><input type="checkbox" name="fetch_missing" value="1"> Ask Plaud for missing start times</label>
+    <button type="submit" class="ta-btn">Scan</button>
+  </form>
+</div>
+
+<div class="ta-card" aria-labelledby="sp-gate-h">
+  <h2 id="sp-gate-h">Auto-resolve gate</h2>
+  <p style="margin:0 0 6px;font-size:13px">
+    Judged <strong>{{ gate.total - gate.unjudged }}</strong> of <strong>{{ gate.total }}</strong> calendar proposals
+    &middot; precision <strong>{{ '%.0f' % (gate.precision * 100) }}%</strong>
+    &middot; right {{ gate.right }}, wrong {{ gate.wrong }}, unsure {{ gate.unsure }}
+    &middot; calendar-2p wrong <strong>{{ gate.two_person_wrong }}</strong>
+  </p>
+  <p style="margin:0;font-size:13px"><strong>{{ gate.gate }}</strong></p>
+  {% if gate.reasons %}<ul style="margin:6px 0 0 18px;font-size:12px" class="ta-muted">{% for r in gate.reasons %}<li>{{ r }}</li>{% endfor %}</ul>{% endif %}
+</div>
+
+<div class="ta-card" aria-labelledby="sp-prop-h">
+  <h2 id="sp-prop-h">Proposals to review ({{ proposals|length }})</h2>
+  {% if not proposals %}<p class="ta-muted" style="font-size:13px;margin:0">No proposals waiting.</p>{% endif %}
+  {% for it in proposals %}
+  <section class="ta-spk-item" aria-label="Proposal {{ loop.index }}">
+    <div class="ta-spk-head">
+      <span class="ta-muted" style="font-size:12px">{{ it.file_label }}</span>
+      <span class="ta-badge ta-badge-scope-internal">{{ it.source }}</span>
+      {% if it.verdict == 'unsure' %}<span class="ta-badge ta-badge-deferred">Unsure</span>{% endif %}
+    </div>
+    {% if it.snippets %}<pre class="ta-spk-snip">{{ it.snippets }}</pre>{% else %}<p class="ta-muted" style="font-size:12px;margin:4px 0">No transcript snippets available.</p>{% endif %}
+    <form method="post" action="/speakers/decide" class="ta-spk-form">
+      <input type="hidden" name="aid" value="{{ it.id }}">
+      <input type="hidden" name="label" value="{{ it.label }}">
+      <label for="p{{ loop.index }}-name"><strong>{{ it.label }}</strong> &rarr; name (used by Right)</label>
+      <input type="text" id="p{{ loop.index }}-name" name="name" value="{{ it.proposed }}" autocomplete="off">
+      <label for="p{{ loop.index }}-actual">Actual name (used by Wrong; optional)</label>
+      <input type="text" id="p{{ loop.index }}-actual" name="actual" autocomplete="off">
+      <span class="ta-spk-buttons">
+        <button type="submit" name="verdict" value="right" class="ta-btn ta-btn-sm" aria-label="Right for proposal {{ loop.index }}">Right</button>
+        <button type="submit" name="verdict" value="wrong" class="ta-btn ta-btn-sm ta-btn-destructive" aria-label="Wrong for proposal {{ loop.index }}">Wrong</button>
+        <button type="submit" name="verdict" value="unsure" class="ta-btn ta-btn-sm ta-btn-secondary" aria-label="Unsure for proposal {{ loop.index }}">Unsure</button>
+      </span>
+    </form>
+  </section>
+  {% endfor %}
+</div>
+
+<div class="ta-card" aria-labelledby="sp-man-h">
+  <h2 id="sp-man-h">Unresolved labels ({{ manual|length }})</h2>
+  {% if not manual %}<p class="ta-muted" style="font-size:13px;margin:0">No unresolved labels waiting.</p>{% endif %}
+  {% for it in manual %}
+  <section class="ta-spk-item" aria-label="Unresolved label {{ loop.index }}">
+    <div class="ta-spk-head">
+      <span class="ta-muted" style="font-size:12px">{{ it.file_label }}</span>
+      <span class="ta-badge ta-badge-scope-internal">tier {{ it.tier }}</span>
+    </div>
+    {% if it.snippets %}<pre class="ta-spk-snip">{{ it.snippets }}</pre>{% else %}<p class="ta-muted" style="font-size:12px;margin:4px 0">No transcript snippets available.</p>{% endif %}
+    {% if it.suggestions %}
+    <p style="margin:6px 0;font-size:12px">Candidates:
+      {% for c in it.suggestions %}<button type="button" class="ta-btn ta-btn-sm ta-btn-secondary ta-spk-chip" data-target="m{{ loop.index0 }}-{{ it.id }}-name" data-name="{{ c }}">{{ c }}</button> {% endfor %}
+    </p>
+    {% endif %}
+    <form method="post" action="/speakers/assign" class="ta-spk-form">
+      <input type="hidden" name="aid" value="{{ it.id }}">
+      <input type="hidden" name="label" value="{{ it.label }}">
+      <label for="m{{ loop.index0 }}-{{ it.id }}-name"><strong>{{ it.label }}</strong> &rarr; name</label>
+      <input type="text" id="m{{ loop.index0 }}-{{ it.id }}-name" name="name" autocomplete="off">
+      <span class="ta-spk-buttons">
+        <button type="submit" name="action" value="assign" class="ta-btn ta-btn-sm" aria-label="Assign name for unresolved label {{ loop.index }}">Assign</button>
+        <button type="submit" name="action" value="leave" class="ta-btn ta-btn-sm ta-btn-secondary" aria-label="Leave unresolved label {{ loop.index }} unresolved">Leave unresolved</button>
+      </span>
+    </form>
+  </section>
+  {% endfor %}
+</div>
+
+<details class="ta-card">
+  <summary><strong>Decided ({{ decided|length }})</strong></summary>
+  {% if not decided %}<p class="ta-muted" style="font-size:13px">Nothing decided yet.</p>{% endif %}
+  {% for it in decided %}
+  <div class="ta-spk-decided">
+    <span class="ta-muted" style="font-size:12px">{{ it.file_label }}</span>
+    <span>{{ it.label }}{% if it.proposed %} &rarr; {{ it.proposed }}{% endif %}{% if it.correct_name %} (actual: {{ it.correct_name }}){% endif %}</span>
+    <span class="ta-badge ta-badge-scope-internal">{{ it.verdict }}</span>
+    {% if it.applied or it.verdict == 'left' %}
+    <form method="post" action="/speakers/undo" style="display:inline">
+      <input type="hidden" name="aid" value="{{ it.id }}">
+      <input type="hidden" name="label" value="{{ it.label }}">
+      <input type="hidden" name="kind" value="{{ it.kind }}">
+      <button type="submit" class="ta-btn ta-btn-sm ta-btn-secondary" aria-label="Undo decision for item {{ loop.index }}">Undo</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+</details>
+
+<style>
+  .ta-spk-item { border-top: 1px solid var(--slds-g-color-border-1, #e5e5e5); padding: 12px 0; }
+  .ta-spk-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .ta-spk-snip { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; font-size: 12px;
+    background: var(--slds-g-color-surface-2, #f3f3f3); padding: 8px; margin: 6px 0; border-radius: 2px; }
+  .ta-spk-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+  .ta-spk-form input[type=text] { min-width: 180px; padding: 4px 6px; }
+  .ta-spk-form input[type=text]:focus-visible { outline: 2px solid var(--slds-g-color-brand-2, #0176d3); outline-offset: 1px; }
+  .ta-spk-buttons { display: inline-flex; gap: 6px; }
+  .ta-spk-decided { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 0; font-size: 13px; }
+</style>
+<script>
+document.querySelectorAll('.ta-spk-chip').forEach(function (b) {
+  b.addEventListener('click', function () {
+    var t = document.getElementById(b.dataset.target);
+    if (t) { t.value = b.dataset.name; t.focus(); }
+  });
+});
+</script>
+"""
+
 _SLACK_CONFIRM_BODY = """\
 {% if flash %}<div class="ta-flash ta-flash-{{ flash_type }}" role="alert">{{ flash }}</div>{% endif %}
 <div class="ta-card">
@@ -3434,6 +3567,16 @@ def _pending_act_count() -> int:
         return 0
 
 
+def _speakers_open_count() -> int:
+    """Undecided proposals in the /speakers queue (a count only; never raises)."""
+    try:
+        from . import speaker_queue as _sq
+        items, _ = _sq.visible(_sq.load())
+        return sum(1 for i in items if i.get("kind") == "proposal" and (_sq._is_open(i) or _sq.is_pending(i)))
+    except Exception:
+        return 0
+
+
 def _last_pipeline_run_hours() -> float | None:
     """Return hours since the last pipeline run, parsed from the log's ----- timestamps.
 
@@ -3502,6 +3645,7 @@ def _render(template: str, **ctx) -> str:
     body_tmpl = env.from_string(template)
     body = Markup(body_tmpl.render(**ctx))
     ctx.setdefault("pending_act_count", _pending_act_count())
+    ctx.setdefault("speakers_open_count", _speakers_open_count())
     ctx.setdefault("render_warnings", _collect_pipeline_warnings())
     ctx.setdefault("page_title", _PAGE_TITLES.get(ctx.get("page", ""), "Transcript Analyzer"))
     return wrapper.render(body=body, shared_url=_shared_folder_url(), **ctx)
@@ -3894,6 +4038,78 @@ def create_app():
             cmd.append("--full")
         threading.Thread(target=_run_job, args=(cmd, mode), daemon=True).start()
         return redirect(url_for("run_page"))
+
+    # ── /speakers: review calendar-derived speaker proposals ─────────────────
+    def _speakers_back(msg, ft="ok"):
+        return redirect(url_for("speakers_page", flash=msg, ft=ft))
+
+    @app.get("/speakers")
+    def speakers_page():
+        from . import speaker_queue as sq
+        data = sq.load()
+        items, hidden_reason = sq.visible(data)
+        proposals = [i for i in items if i.get("kind") == "proposal" and (sq._is_open(i) or sq.is_pending(i))]
+        manual = [i for i in items if i.get("kind") == "manual" and sq._is_open(i)]
+        decided = [i for i in items if i not in proposals and i not in manual]
+        evidence, _ = sq.countable(data)
+        return _render(
+            _SPEAKERS_BODY, page="speakers",
+            flash=request.args.get("flash", ""), flash_type=request.args.get("ft", "ok"),
+            hidden_reason=hidden_reason, scanned_at=data.get("scanned_at"),
+            total_items=len(items), proposals=proposals, manual=manual, decided=decided,
+            gate=sq.summary(evidence), default_since="2026-10-01",
+        )
+
+    @app.post("/speakers/scan")
+    def speakers_scan():
+        global _job
+        from datetime import datetime as _dt
+        since = request.form.get("since", "").strip()
+        if since:
+            try:
+                _dt.strptime(since, "%Y-%m-%d")
+            except ValueError:
+                return _speakers_back("Invalid since-date (need YYYY-MM-DD)", "err")
+        with _job_lock:
+            if _job and not _job["done"]:
+                return _speakers_back("A job is already running", "err")
+            _job = {"mode": "speakers-scan", "output": "", "done": False, "returncode": None, "new_count": 0}
+        script = Path(__file__).parent.parent / "bin" / "resolve_speakers.py"
+        cmd = [sys.executable, "-u", str(script), "--queue"]
+        if since:
+            cmd += ["--since", since]
+        if request.form.get("fetch_missing"):
+            cmd.append("--fetch-missing")
+        threading.Thread(target=_run_job, args=(cmd, "speakers-scan"), daemon=True).start()
+        return redirect(url_for("run_page"))
+
+    @app.post("/speakers/decide")
+    def speakers_decide():
+        from . import speaker_queue as sq
+        aid, label = request.form.get("aid", ""), request.form.get("label", "")
+        verdict = request.form.get("verdict", "")
+        # Each verdict reads only its own field: Right never picks up the 'Actual name' box.
+        name = request.form.get("actual", "") if verdict == "wrong" else request.form.get("name", "")
+        ok, msg = sq.decide(aid, label, verdict, name=name if name.strip() else None)
+        return _speakers_back(msg, "ok" if ok else "err")
+
+    @app.post("/speakers/assign")
+    def speakers_assign():
+        from . import speaker_queue as sq
+        aid, label = request.form.get("aid", ""), request.form.get("label", "")
+        if request.form.get("action") == "leave":
+            ok, msg = sq.leave_unresolved(aid, label)
+        else:
+            ok, msg = sq.assign(aid, label, request.form.get("name", ""))
+        return _speakers_back(msg, "ok" if ok else "err")
+
+    @app.post("/speakers/undo")
+    def speakers_undo():
+        from . import speaker_queue as sq
+        kind = request.form.get("kind", "")
+        ok, msg = sq.undo(request.form.get("aid", ""), request.form.get("label", ""),
+                          kind=kind if kind in ("proposal", "manual") else None)
+        return _speakers_back(msg, "ok" if ok else "err")
 
     @app.post("/run-analysis")
     def run_analysis():

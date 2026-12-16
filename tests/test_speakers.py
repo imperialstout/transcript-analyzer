@@ -685,3 +685,47 @@ def test_module_never_prints_titles(capsys):
     speakers.apply_to_text(DOC_CLEAN, _resolution(), event=ev(T0, title="Secret Title"))
     out = capsys.readouterr()
     assert "Secret Title" not in out.out + out.err
+
+
+# ------------------------------------------------------------------ name canonicalization
+
+def test_last_first_display_is_flipped():
+    assert speakers.attendee_name(att("Roeder, Brett", "b@example.com"), []) == ("Brett Roeder", True)
+    assert speakers.attendee_name(att("Van Berg, Jan Willem", ""), []) == ("Jan Willem Van Berg", True)
+
+
+def test_last_first_flip_then_known_spelling():
+    known = ["Brett Roeder"]
+    assert speakers.attendee_name(att("Roeder, Brett", ""), known) == ("Brett Roeder", True)
+
+
+def test_display_folds_to_known_spelling():
+    known = ["Colin O'Neill", "Zoë Müller", "Anne-Marie Fox"]
+    assert speakers.attendee_name(att("Colin Oneill", ""), known) == ("Colin O'Neill", True)
+    assert speakers.attendee_name(att("colin o’neill", ""), known) == ("Colin O'Neill", True)
+    assert speakers.attendee_name(att("Zoe Muller", ""), known) == ("Zoë Müller", True)
+    assert speakers.attendee_name(att("Anne Marie Fox", ""), known)[0] == "Anne Marie Fox"  # space != hyphen
+    assert speakers.attendee_name(att("AnneMarie Fox", ""), known) == ("Anne-Marie Fox", True)
+
+
+def test_email_derived_name_folds_to_known_spelling():
+    assert speakers.attendee_name(att("", "colin.oneill@example.com"), ["Colin O'Neill"]) == ("Colin O'Neill", True)
+
+
+@pytest.mark.parametrize("display", [
+    "Acme Corp Inc., Support Desk",   # corporate suffix before the comma
+    "Smith, Pat, Jr",                 # two commas
+    "Room 4, Building 2",             # digits
+    "Doe, Pat <pat@example.com>",     # email marker
+    "Lee,",                           # empty side
+])
+def test_last_first_flip_negatives_left_alone(display):
+    name, _ = speakers.attendee_name(att(display, ""), [])
+    assert name != "Pat Doe" and (name is None or "@" not in name)
+    if " " in display and "@" not in display:
+        assert name == display
+
+
+def test_event_attendee_names_uses_canonical_names():
+    people = [att("Roeder, Brett", ""), att("Colin Oneill", "")]
+    assert speakers.event_attendee_names(ev(attendees=people), ["Colin O'Neill"]) == ["Brett Roeder", "Colin O'Neill"]

@@ -17,6 +17,7 @@ DRY-RUN is the default; nothing is written without --apply. --apply also needs
     python bin/resolve_speakers.py --no-llm          # 2-person rule only, no pick call
     python bin/resolve_speakers.py --fetch-missing   # ask the Plaud CLI for missing start times
     python bin/resolve_speakers.py --apply --backup-dir <dir>
+    python bin/resolve_speakers.py --queue [PATH]    # dry-run + refresh the /speakers review queue
 
 Needs SELF_NAME in .env (the reader's own name, never matched as "the other
 person"). PERSONAL_CALENDARS (comma-separated calendar titles) marks a recording
@@ -263,7 +264,10 @@ def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, s
     counts, skipped = report["counts"], report["skipped"]
     aid, labels, text = item["aid"], item["labels"], item["text"]
     entry = {"id": aid, "key": item["key"], "tier": None, "resolved": {}, "sources": {},
-             "suggestions": [], "status": ""}
+             "suggestions": [], "status": "",
+             # Queue-only extras (speaker_queue.scan); never printed by format_report.
+             "path": str(item["path"]), "meeting_date": item["day"].isoformat() if item["day"] else "",
+             "unresolved": [], "blocked": list(getattr(labels, "blocked", [])), "choices": []}
     report["files"].append(entry)
 
     match = speakers.match_event(item["window"], events, tzinfo_local=tz)
@@ -280,6 +284,7 @@ def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, s
 
     if match.tier != "A":
         entry["suggestions"] = _suggestions(match.candidates, self_name, known_names)
+        entry["unresolved"], entry["choices"] = list(labels), list(entry["suggestions"])
         report["unresolved"][f"tier {match.tier}: no auto-resolve"] += len(labels)
         entry["status"] = f"tier_{match.tier}"
         return
@@ -306,6 +311,8 @@ def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, s
     )
     for label in res.unresolved:
         report["unresolved"][res.reasons.get(label, "unresolved")] += 1
+    entry["unresolved"] = list(res.unresolved)
+    entry["choices"] = _suggestions([event], self_name, known_names)
     new_labels = {k: v for k, v in res.speakers.items() if res.sources.get(k) != "manual"}
     if not new_labels:
         entry["status"] = "unresolved"
@@ -411,7 +418,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backup-dir", help="existing, non-empty backup of Analyzed/ (required with --apply)")
     ap.add_argument("--yes-backed-up", action="store_true", help="assert Analyzed/ is already backed up")
     ap.add_argument("--verbose", action="store_true", help="append a per-file section with people's names")
+    ap.add_argument("--queue", nargs="?", const="", metavar="PATH",
+                    help="dry-run, then write the /speakers review queue (default path: "
+                         "~/.cache/transcript-analyzer/speaker-queue.json); excludes --apply")
     args = ap.parse_args(argv)
+
+    if args.queue is not None and args.apply:
+        print("--queue is a dry-run scan and cannot be combined with --apply", file=sys.stderr)
+        return 2
 
     if args.apply:
         backup_ok = False
@@ -432,6 +446,12 @@ def main(argv: list[str] | None = None) -> int:
         limit=args.limit, fetch_missing=args.fetch_missing,
     )
     print(format_report(report, verbose=args.verbose))
+    if args.queue is not None and code not in (2, 3):
+        from analyzer import speaker_queue
+
+        n = speaker_queue.scan(report, path=Path(args.queue).expanduser() if args.queue else None)
+        print(f"  review queue: {n['proposals']} proposals, {n['manual']} unresolved, "
+              f"{n['kept']} kept, {n['dropped']} dropped")
     return code
 
 

@@ -393,3 +393,42 @@ def test_limit_caps_files_with_labels(env, capsys):
     env.fetch = lambda s, e: CalendarFetch("ok", events=[event(), event(start=T0 + timedelta(days=1))])
     _, out = env.run("--limit", "1", capsys=capsys)
     assert "over_limit: 1" in out and "labels resolved:              1" in out
+
+
+def test_queue_flag_writes_queue_and_prints_counts_only(env, capsys, tmp_path):
+    f = env.add()
+    before = (f.read_bytes(), f.with_name(SHARE).read_bytes())
+    q = tmp_path / "q" / "queue.json"
+    rc, out = env.run("--queue", str(q), "--verbose", capsys=capsys)
+    assert rc == 0 and "review queue: 1 proposals, 0 unresolved" in out
+    assert (f.read_bytes(), f.with_name(SHARE).read_bytes()) == before   # still a dry run
+    items = json.loads(q.read_text(encoding="utf-8"))["items"]
+    assert [(i["label"], i["proposed"], i["kind"]) for i in items] == [("Speaker 1", OTHER, "proposal")]
+    assert TITLE not in q.read_text(encoding="utf-8") and EMAIL not in q.read_text(encoding="utf-8")
+    _, quiet = env.run("--queue", str(q), capsys=capsys)
+    assert OTHER not in quiet and "cutover" not in quiet
+
+
+def test_queue_flag_conflicts_with_apply(env, capsys, tmp_path):
+    f = env.add()
+    before = f.read_bytes()
+    q = tmp_path / "queue.json"
+    assert env.run("--queue", str(q), "--apply", "--yes-backed-up")[0] == 2
+    assert f.read_bytes() == before and not q.exists() and env.fetch_calls == []
+
+
+def test_queue_flag_requires_self_name(env, capsys, tmp_path):
+    env.w.set_config(self_name="")
+    env.add()
+    q = tmp_path / "queue.json"
+    rc, out = env.run("--queue", str(q), capsys=capsys)
+    assert rc == 2 and "SELF_NAME" in out and not q.exists()
+
+
+def test_report_entries_carry_unresolved_labels_for_queue(env):
+    env.fetch = lambda s, e: CalendarFetch("ok", events=[event(start=T0 - timedelta(minutes=35))])
+    env.add()
+    env.flush()
+    code, report = rs.run()
+    (f,) = report["files"]
+    assert f["unresolved"] == ["Speaker 1"] and f["meeting_date"] == "2026-12-11" and f["path"]

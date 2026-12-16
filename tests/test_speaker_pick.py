@@ -59,6 +59,18 @@ def test_extract_timestamp_format():
     assert "[00:12] Speaker 1: happy to walk through it" in out["Speaker 1"]
 
 
+def test_extract_plaud_timestamp_range_format():
+    t = (
+        "[00:11 - 00:14] Speaker 2: thanks, Alex\n"
+        "[00:14 - 00:20] Speaker 1: happy to walk through it\n"
+        "[00:20 - 00:25] Speaker 2: great"
+    )
+    out = speaker_pick.extract_snippets(t, ["Speaker 1"])
+    assert out["Speaker 1"] == (
+        "[00:11 - 00:14] Speaker 2: thanks, Alex\n[00:14 - 00:20] Speaker 1: happy to walk through it"
+    )
+
+
 def test_extract_bold_format():
     t = "**Speaker 2**: thanks, Alex\n**Speaker 1**: happy to walk through it"
     out = speaker_pick.extract_snippets(t, ["Speaker 1"])

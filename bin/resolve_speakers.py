@@ -262,7 +262,8 @@ def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, s
              personal_cals, manifest) -> None:
     counts, skipped = report["counts"], report["skipped"]
     aid, labels, text = item["aid"], item["labels"], item["text"]
-    entry = {"id": aid, "tier": None, "resolved": {}, "suggestions": [], "status": ""}
+    entry = {"id": aid, "key": item["key"], "tier": None, "resolved": {}, "sources": {},
+             "suggestions": [], "status": ""}
     report["files"].append(entry)
 
     match = speakers.match_event(item["window"], events, tzinfo_local=tz)
@@ -333,6 +334,7 @@ def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, s
         return
 
     entry["resolved"] = dict(new_labels)
+    entry["sources"] = {k: res.sources.get(k) for k in new_labels}
     counts["files_resolved"] += 1
     for label, src in ((k, res.sources.get(k)) for k in new_labels):
         counts["labels_resolved"] += 1

@@ -32,7 +32,8 @@ _SYSTEM = (
     "requested. Prefer \"unresolved\" over a guess."
 )
 
-_TS = r"[\[(]?\d{1,2}:\d{2}(?::\d{2})?[\])]?"
+_CLOCK = r"\d{1,2}:\d{2}(?::\d{2})?"
+_TS = rf"[\[(]?{_CLOCK}(?:\s*[-–]\s*{_CLOCK})?[\])]?"
 _TS_ONLY = re.compile(rf"^{_TS}$")
 _BARE_FOLLOW_MAX = 4
 _NOTE_LINES_MAX = 5

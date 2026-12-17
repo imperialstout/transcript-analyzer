@@ -28,10 +28,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analyzer import file_tags, frontmatter, program_pulse, synthesize, timecard  # noqa: E402
+from analyzer import file_tags, frontmatter, paths, program_pulse, synthesize, timecard  # noqa: E402
 from analyzer.config import CONFIG  # noqa: E402
 
-CACHE_DIR = Path("~/.cache/transcript-analyzer").expanduser()
+CACHE_DIR = paths.state_dir()
 
 # Fields compared by --diff, in display order.
 FIELDS = (

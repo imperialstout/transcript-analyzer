@@ -33,7 +33,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analyzer import speaker_pick  # noqa: E402
+from analyzer import paths, speaker_pick  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("resolve_speakers", Path(__file__).with_name("resolve_speakers.py"))
 rs = importlib.util.module_from_spec(_spec)
@@ -43,7 +43,7 @@ GATE_MIN_LABELS = 30
 GATE_MIN_PRECISION = 0.95
 SNIPPET_CHARS = 700
 VERDICTS = ("right", "wrong", "unsure")
-_DEFAULT_DIR = Path.home() / ".cache" / "transcript-analyzer"
+_DEFAULT_DIR = paths.state_dir()
 
 
 def build_sheet(report: dict) -> list[dict]:

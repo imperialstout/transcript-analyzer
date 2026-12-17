@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Session-start hook: inject pending morning brief items into Claude context.
 
-Reads ~/.cache/transcript-analyzer/brief-state.json and prints a short
+Reads <STATE_DIR>/brief-state.json (default ~/.cache/transcript-analyzer/) and prints a short
 summary of pending act items and overdue they-owe items to stdout.
 Claude Code's PreToolUse/session-start hook captures this output and
 prepends it to the conversation context.
@@ -20,7 +20,23 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-_STATE_PATH = Path("~/.cache/transcript-analyzer/brief-state.json").expanduser()
+
+def _resolve_state_path() -> Path:
+    """<STATE_DIR>/brief-state.json via analyzer/paths.py, loaded by file path so this
+    standalone script needs no package import. Any failure falls back to the old default:
+    this hook must never crash a session start."""
+    try:
+        import importlib.util
+        src = Path(__file__).resolve().parent.parent / "analyzer" / "paths.py"
+        spec = importlib.util.spec_from_file_location("_ta_paths", src)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.state_dir() / "brief-state.json"
+    except Exception:
+        return Path("~/.cache/transcript-analyzer/brief-state.json").expanduser()
+
+
+_STATE_PATH = _resolve_state_path()
 _STALE_DAYS = 3  # suppress if most recent brief is older than this
 
 
@@ -43,6 +59,14 @@ def _business_days_since(iso_date: str) -> int:
 
 
 def main() -> None:
+    """A session start must never fail on a bad state file, EDEADLK, a bad deadline, etc."""
+    try:
+        _run()
+    except Exception:
+        sys.exit(0)
+
+
+def _run() -> None:
     if not _STATE_PATH.exists():
         sys.exit(0)
 

@@ -1,6 +1,6 @@
 """Morning brief state store.
 
-Manages ~/.cache/transcript-analyzer/brief-state.json — the machine-global
+Manages <state_dir>/brief-state.json (default ~/.cache/transcript-analyzer/brief-state.json) — the machine-global
 record of items surfaced in morning triage sessions: act items Brad owns,
 watch items to monitor, delegate items, they-owe commitments, and day-specific
 insights.
@@ -33,7 +33,9 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-_STATE_PATH = Path("~/.cache/transcript-analyzer/brief-state.json").expanduser()
+from . import paths
+
+_STATE_PATH = paths.state_dir() / "brief-state.json"
 
 _VALID_TYPES = {"act", "watch", "delegate", "they-owe", "insight"}
 _VALID_STATUSES = {"pending", "complete", "deferred", "expired", "dropped", "dismissed"}

@@ -87,3 +87,27 @@ else
     # No summary line means the script crashed before completion. Always notify.
     "$NOTIFY" "Transcript Analyzer — error" "Run did not complete cleanly. Click to open the log." "$LOG_FILE" "Basso" "transcript-analyzer"
 fi
+# Status of the notification block above; this script's exit status.
+NOTIFY_RC=$?
+
+# State snapshot (card R1). Best-effort and bounded: a hung Drive mount must not hold the
+# lock dir above, so give it 2 minutes and move on. Never alters this script's exit status.
+if [[ -f "$SCRIPT_DIR/backup_state.py" ]]; then
+    "$VENV_PYTHON" "$SCRIPT_DIR/backup_state.py" >> "$LOG_FILE" 2>&1 &
+    BACKUP_PID=$!
+    for _ in $(seq 1 120); do
+        kill -0 "$BACKUP_PID" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$BACKUP_PID" 2>/dev/null; then
+        kill "$BACKUP_PID" 2>/dev/null
+        # A process stuck on the mount may ignore TERM; `wait` below must not hang on it.
+        for _ in 1 2 3 4 5; do
+            kill -0 "$BACKUP_PID" 2>/dev/null || break
+            sleep 1
+        done
+        kill -9 "$BACKUP_PID" 2>/dev/null
+    fi
+    wait "$BACKUP_PID" 2>/dev/null
+fi
+exit "$NOTIFY_RC"

@@ -1,7 +1,8 @@
 """Review queue behind the /speakers page (Phase 5 card P7).
 
-Persisted at ~/.cache/transcript-analyzer/speaker-queue.json (never Drive, never
-the repo):
+Persisted at <state_dir>/speaker-queue.json (default ~/.cache/transcript-analyzer; see
+analyzer/paths.py). Never the repo: it holds names and transcript snippets. It may live in
+Drive only per machine, by pointing STATE_DIR at Workcall/_state/<machine>/:
 
     {"version": 1, "scanned_at": iso, "items": [item, ...]}
 
@@ -32,10 +33,10 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import file_tags, filesystem, frontmatter, speaker_memory, speaker_pick, speakers
+from . import file_tags, filesystem, frontmatter, paths, speaker_memory, speaker_pick, speakers
 from .config import CONFIG
 
-_QUEUE_PATH = Path("~/.cache/transcript-analyzer/speaker-queue.json").expanduser()
+_QUEUE_PATH = paths.state_dir() / "speaker-queue.json"
 VERSION = 1
 VERDICTS = ("right", "wrong", "unsure")
 

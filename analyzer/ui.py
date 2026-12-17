@@ -20,9 +20,38 @@ import threading
 import time
 from pathlib import Path
 
+from . import paths
+
 _ENV_PATH = Path("~/.config/transcript-analyzer/.env").expanduser()
 _LOG_PATH = Path("~/Library/Logs/transcript-analyzer.log").expanduser()
-_PROGRAM_OVERRIDES_PATH = Path("~/.cache/transcript-analyzer/program-overrides.json").expanduser()
+_PROGRAM_OVERRIDES_PATH = paths.state_dir() / "program-overrides.json"
+
+
+_backup_mod = None
+_backup_mod_lock = threading.Lock()
+
+
+def _backup_module():
+    """bin/backup_state.py, loaded once (bin scripts are not a package). The startup thread and
+    a settings-page click can race to the first load."""
+    global _backup_mod
+    with _backup_mod_lock:
+        if _backup_mod is None:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "_ta_backup_state", Path(__file__).resolve().parent.parent / "bin" / "backup_state.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _backup_mod = mod
+        return _backup_mod
+
+
+def _startup_backup() -> None:
+    """Throttled snapshot at UI start; runs on a thread and can never block or break startup."""
+    try:
+        _backup_module().run_backup(force=False)
+    except Exception:
+        pass
 
 
 def _load_program_overrides() -> dict:
@@ -2410,6 +2439,14 @@ _SETTINGS_BODY = """\
 </div>
 
 <div class="ta-card">
+  <h2>State backup</h2>
+  <form method="post" action="/settings/backup-state" style="display:inline">
+    <button type="submit" class="ta-btn ta-btn-secondary">Back up state now</button>
+  </form>
+  <div style="font-size:12px;color:var(--slds-g-color-on-surface-4,#706e6b);margin-top:8px">{{ backup_line }}</div>
+</div>
+
+<div class="ta-card">
   <h2>Display</h2>
   <div class="ta-field">
     <label>Color mode</label>
@@ -4190,6 +4227,10 @@ def create_app():
     @app.get("/settings")
     def settings():
         vals = _load_env_file()
+        try:
+            backup_line = _backup_module().describe_last_backup()
+        except Exception:
+            backup_line = "Last backup: unknown"
         drive_files = [
             ("PromptLibrary.md", str(CONFIG.prompt_library_path)),
             ("Program_Context_Brief.md", str(CONFIG.context_brief_path)),
@@ -4204,9 +4245,19 @@ def create_app():
             drive_files=drive_files,
             log_path=str(_LOG_PATH),
             prog_order=_merged_prog_order(),
+            backup_line=backup_line,
             flash=request.args.get("flash", ""),
             flash_type=request.args.get("ft", "ok"),
         )
+
+    @app.post("/settings/backup-state")
+    def backup_state_now():
+        try:
+            res = _backup_module().run_backup(force=True)
+        except Exception as e:
+            return redirect(url_for("settings", flash=f"Backup failed ({type(e).__name__})", ft="err"))
+        return redirect(url_for("settings", flash=res.message,
+                                ft="err" if res.status == "unavailable" else "ok"))
 
     @app.post("/settings")
     def save_settings():
@@ -4866,6 +4917,7 @@ def main(port: int = 7070) -> int:
                     "--port", str(args.port), "--no-open"]
 
     app = create_app()
+    threading.Thread(target=_startup_backup, daemon=True).start()
     url = f"http://localhost:{args.port}"
     print(f"Dashboard running at {url}")
     if not args.no_open:

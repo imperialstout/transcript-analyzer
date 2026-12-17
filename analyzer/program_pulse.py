@@ -33,7 +33,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
-from . import claude_cli, file_tags
+from . import claude_cli, file_tags, paths
 from .config import CONFIG
 
 # ---------------------------------------------------------------------------
@@ -149,7 +149,7 @@ def _parse_analyzed_meta(path: Path) -> dict:
     return {"workstream": workstream, "participants": participants, "title": title}
 
 
-_OVERRIDES_PATH = Path("~/.cache/transcript-analyzer/program-overrides.json").expanduser()
+_OVERRIDES_PATH = paths.state_dir() / "program-overrides.json"
 
 
 def _load_overrides() -> dict:

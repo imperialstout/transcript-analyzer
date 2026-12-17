@@ -1,7 +1,8 @@
 """What /speakers decisions taught the matcher (Phase 5 card P7b).
 
-Persisted at ~/.cache/transcript-analyzer/speaker-memory.json (never Drive, never
-the repo):
+Persisted at <state_dir>/speaker-memory.json (default ~/.cache/transcript-analyzer; see
+analyzer/paths.py). Never the repo: it holds names. It may live in Drive only per machine,
+by pointing STATE_DIR at Workcall/_state/<machine>/:
 
     {"version": 1,
      "extra_attendees": {series_id: {fold(name): {"name", "count"}}},
@@ -11,7 +12,7 @@ the repo):
 A series is identified by `series_id`: a hash of the normalized calendar title
 (CalendarEvent has no recurring series id). Titles are private, so not even the
 normalized title is stored: only the hash, here and on queue items, and it is
-never printed, logged, or written to Drive, frontmatter or a [SHAREABLE] copy.
+never printed, logged, or written to frontmatter or a [SHAREABLE] copy.
 
 Learning is conservative by construction: extra attendees only ADD picker
 candidates, and confusions only route a label to review. Nothing here makes the
@@ -34,11 +35,11 @@ import re
 import unicodedata
 from pathlib import Path
 
-from . import speakers
+from . import paths, speakers
 
 log = logging.getLogger(__name__)
 
-_MEMORY_PATH = Path("~/.cache/transcript-analyzer/speaker-memory.json").expanduser()
+_MEMORY_PATH = paths.state_dir() / "speaker-memory.json"
 VERSION = 1
 
 # ------------------------------------------------------------------ series key

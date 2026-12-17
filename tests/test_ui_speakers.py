@@ -217,8 +217,9 @@ def test_manual_row_buttons_have_aria_labels(env, client, qpath):
     env.add()
     scan(env, qpath)
     html = client.get("/speakers").get_data(as_text=True)
-    assert 'aria-label="Assign name for unresolved label 1"' in html
-    assert 'aria-label="Leave unresolved label 1 unresolved"' in html
+    import re
+    assert re.search(r'aria-label="Assign name for unresolved label [ab]1"', html)
+    assert re.search(r'aria-label="Leave unresolved label [ab]1 unresolved"', html)
 
 
 def test_undo_form_posts_kind_and_route_uses_it(env, client, qpath):
@@ -262,3 +263,28 @@ def test_global_submit_guard_defers_disabling_buttons():
 def test_decision_redirect_anchors_to_flash(client):
     r = client.post("/speakers/decide", data={"aid": "x", "label": "y", "verdict": "bogus"})
     assert r.headers["Location"].endswith("#sp-flash")
+
+
+def test_unresolved_section_is_collapsed_and_splits_workable_rows(env, client, qpath):
+    tier_b(env)
+    env.add()
+    scan(env, qpath)
+    html = client.get("/speakers").get_data(as_text=True)
+    assert '<details class="ta-card" aria-labelledby="sp-man-h">' in html
+    assert "optional; not part of the gate" in html
+
+
+def test_every_candidate_chip_targets_an_existing_input(env, client, qpath):
+    import re
+    tier_b(env)
+    env.add()
+    data = scan(env, qpath)
+    for it in data["items"]:
+        if it.get("kind") == "manual":
+            it["snippets"], it["suggestions"] = "x", ["Pat Kim", "Lee Roy", "Ann Bee"]
+    sq.save(data, qpath)
+    html = client.get("/speakers").get_data(as_text=True)
+    targets = re.findall(r'data-target="([^"]+)"', html)
+    assert len(targets) >= 3
+    for t in targets:
+        assert f'id="{t}"' in html

@@ -3270,11 +3270,10 @@ _SPEAKERS_BODY = """\
   {% endfor %}
 </div>
 
-<div class="ta-card" aria-labelledby="sp-man-h">
-  <h2 id="sp-man-h">Unresolved labels ({{ manual|length }})</h2>
-  {% if not manual %}<p class="ta-muted" style="font-size:13px;margin:0">No unresolved labels waiting.</p>{% endif %}
-  {% for it in manual %}
-  <section class="ta-spk-item" aria-label="Unresolved label {{ loop.index }}">
+{% macro manual_rows(rows, pfx) %}
+  {% for it in rows %}
+  {% set rid = 'm' ~ pfx ~ loop.index0 ~ '-' ~ it.id ~ '-name' %}
+  <section class="ta-spk-item" aria-label="Unresolved label {{ pfx }}{{ loop.index }}">
     <div class="ta-spk-head">
       <span class="ta-muted" style="font-size:12px">{{ it.file_label }}</span>
       <span class="ta-badge ta-badge-scope-internal">tier {{ it.tier }}</span>
@@ -3282,22 +3281,34 @@ _SPEAKERS_BODY = """\
     {% if it.snippets %}<pre class="ta-spk-snip">{{ it.snippets }}</pre>{% else %}<p class="ta-muted" style="font-size:12px;margin:4px 0">No transcript snippets available.</p>{% endif %}
     {% if it.suggestions %}
     <p style="margin:6px 0;font-size:12px">Candidates:
-      {% for c in it.suggestions %}<button type="button" class="ta-btn ta-btn-sm ta-btn-secondary ta-spk-chip" data-target="m{{ loop.index0 }}-{{ it.id }}-name" data-name="{{ c }}">{{ c }}</button> {% endfor %}
+      {% for c in it.suggestions %}<button type="button" class="ta-btn ta-btn-sm ta-btn-secondary ta-spk-chip" data-target="{{ rid }}" data-name="{{ c }}">{{ c }}</button> {% endfor %}
     </p>
     {% endif %}
     <form method="post" action="/speakers/assign" class="ta-spk-form">
       <input type="hidden" name="aid" value="{{ it.id }}">
       <input type="hidden" name="label" value="{{ it.label }}">
-      <label for="m{{ loop.index0 }}-{{ it.id }}-name"><strong>{{ it.label }}</strong> &rarr; name</label>
-      <input type="text" id="m{{ loop.index0 }}-{{ it.id }}-name" name="name" autocomplete="off">
+      <label for="m{{ pfx }}{{ loop.index0 }}-{{ it.id }}-name"><strong>{{ it.label }}</strong> &rarr; name</label>
+      <input type="text" id="{{ rid }}" name="name" autocomplete="off">
       <span class="ta-spk-buttons">
-        <button type="submit" name="action" value="assign" class="ta-btn ta-btn-sm" aria-label="Assign name for unresolved label {{ loop.index }}">Assign</button>
-        <button type="submit" name="action" value="leave" class="ta-btn ta-btn-sm ta-btn-secondary" aria-label="Leave unresolved label {{ loop.index }} unresolved">Leave unresolved</button>
+        <button type="submit" name="action" value="assign" class="ta-btn ta-btn-sm" aria-label="Assign name for unresolved label {{ pfx }}{{ loop.index }}">Assign</button>
+        <button type="submit" name="action" value="leave" class="ta-btn ta-btn-sm ta-btn-secondary" aria-label="Leave unresolved label {{ pfx }}{{ loop.index }} unresolved">Leave unresolved</button>
       </span>
     </form>
   </section>
   {% endfor %}
-</div>
+{% endmacro %}
+<details class="ta-card" aria-labelledby="sp-man-h">
+  <summary id="sp-man-h"><strong>Unresolved labels ({{ manual|length }})</strong>
+    <span class="ta-muted" style="font-size:12px"> &mdash; optional; not part of the gate. {{ manual_worth|length }} have snippets and candidate names.</span></summary>
+  {% if not manual %}<p class="ta-muted" style="font-size:13px;margin:8px 0 0">No unresolved labels waiting.</p>{% endif %}
+  {{ manual_rows(manual_worth, 'a') }}
+  {% if manual_rest %}
+  <details style="margin-top:10px">
+    <summary class="ta-muted" style="font-size:12px">{{ manual_rest|length }} more without snippets or candidates</summary>
+    {{ manual_rows(manual_rest, 'b') }}
+  </details>
+  {% endif %}
+</details>
 
 <details class="ta-card">
   <summary><strong>Decided ({{ decided|length }})</strong></summary>
@@ -4054,6 +4065,9 @@ def create_app():
         items, hidden_reason = sq.visible(data)
         proposals = [i for i in items if i.get("kind") == "proposal" and (sq._is_open(i) or sq.is_pending(i))]
         manual = [i for i in items if i.get("kind") == "manual" and sq._is_open(i)]
+        manual.sort(key=lambda i: i.get("meeting_date") or "", reverse=True)
+        manual_worth = [i for i in manual if i.get("snippets") and i.get("suggestions")]
+        manual_rest = [i for i in manual if not (i.get("snippets") and i.get("suggestions"))]
         decided = [i for i in items if i not in proposals and i not in manual]
         evidence, _ = sq.countable(data)
         return _render(
@@ -4061,6 +4075,7 @@ def create_app():
             flash=request.args.get("flash", ""), flash_type=request.args.get("ft", "ok"),
             hidden_reason=hidden_reason, scanned_at=data.get("scanned_at"),
             total_items=len(items), proposals=proposals, manual=manual, decided=decided,
+            manual_worth=manual_worth, manual_rest=manual_rest,
             gate=sq.summary(evidence), default_since="2026-10-01",
         )
 

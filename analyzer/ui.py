@@ -3277,6 +3277,47 @@ _SPEAKERS_BODY = """\
   </p>
   <p style="margin:0;font-size:13px"><strong>{{ gate.gate }}</strong></p>
   {% if gate.reasons %}<ul style="margin:6px 0 0 18px;font-size:12px" class="ta-muted">{% for r in gate.reasons %}<li>{{ r }}</li>{% endfor %}</ul>{% endif %}
+  <p style="margin:8px 0 0;font-size:12px" id="sp-audit-line">
+    {% if audit.state == 'done' %}
+    Spot check: <strong>{{ audit.agree }} of {{ audit.replays }}</strong> replays agree ({{ '%.0f' % (audit.agreement * 100) }}%)
+    &middot; decoys caught <strong>{{ audit.decoys_caught }} of {{ audit.decoys }}</strong>{% if audit.decoys_accepted %}, accepted <strong>{{ audit.decoys_accepted }}</strong>{% endif %}
+    &middot; <strong>{{ 'OK' if audit.ok else 'WARNING: verdicts may be inflated' }}</strong>
+    <span class="ta-muted">(taken at {{ audit.gate_judged }} judged)</span>
+    {% if audit.reasons %}<span class="ta-muted"> &mdash; {{ audit.reasons|join('; ') }}</span>{% endif %}
+    {% elif audit_open %}<span class="ta-muted">Spot check in progress.</span>
+    {% else %}<span class="ta-muted">Spot check not run. Run one below before enabling auto-resolve.</span>{% endif %}
+  </p>
+</div>
+
+<div class="ta-card" aria-labelledby="sp-audit-h">
+  <h2 id="sp-audit-h">Spot check</h2>
+  <p class="ta-muted" style="font-size:12px;margin:0 0 8px">
+    Re-judge about 10 rows you already decided, plus a few decoys with a different person's name swapped in. Earlier verdicts are hidden.
+    Answers only feed this check; nothing is written to your analyses.
+  </p>
+  {% if audit_open %}
+  <p style="font-size:12px;margin:0 0 6px"><strong>{{ audit_total - audit_rows|length }}</strong> of {{ audit_total }} answered.</p>
+  {% for it in audit_rows %}
+  <section class="ta-spk-item" aria-label="Spot check row {{ loop.index }}">
+    {% if it.snippets %}<pre class="ta-spk-snip">{{ it.snippets }}</pre>{% else %}<p class="ta-muted" style="font-size:12px;margin:4px 0">No transcript snippets available.</p>{% endif %}
+    <form method="post" action="/speakers/audit/answer" class="ta-spk-form">
+      <input type="hidden" name="rid" value="{{ audit_rid }}">
+      <input type="hidden" name="eid" value="{{ it.eid }}">
+      <span><strong>{{ it.label }}</strong> &rarr; {{ it.shown }}</span>
+      <span class="ta-spk-buttons">
+        <button type="submit" name="verdict" value="right" class="ta-btn ta-btn-sm" aria-label="Right for spot check row {{ loop.index }}">Right</button>
+        <button type="submit" name="verdict" value="wrong" class="ta-btn ta-btn-sm ta-btn-destructive" aria-label="Wrong for spot check row {{ loop.index }}">Wrong</button>
+        <button type="submit" name="verdict" value="unsure" class="ta-btn ta-btn-sm ta-btn-secondary" aria-label="Unsure for spot check row {{ loop.index }}">Unsure</button>
+      </span>
+    </form>
+  </section>
+  {% endfor %}
+  {% endif %}
+  {% if not audit_hidden %}
+  <form method="post" action="/speakers/audit/start" style="margin-top:8px">
+    <button type="submit" class="ta-btn ta-btn-sm ta-btn-secondary">{{ 'Restart spot check' if audit_open else 'Start spot check' }}</button>
+  </form>
+  {% endif %}
 </div>
 
 <div class="ta-card" aria-labelledby="sp-prop-h">
@@ -4129,6 +4170,19 @@ def create_app():
         manual_rest = [i for i in manual if not (i.get("snippets") and i.get("suggestions"))]
         decided = [i for i in items if i not in proposals and i not in manual]
         evidence, _ = sq.countable(data)
+        from . import speaker_audit as sa
+        audit_data = sa.load()
+        avail = sa.avail_of(evidence)
+        open_round = None if hidden_reason else sa.current(audit_data, avail)
+        audit = sa.summary(None if hidden_reason else sa.latest_done(audit_data, avail), avail)
+        audit_rows = []
+        if open_round:
+            snips = {}
+            for i in evidence:
+                if i.get("snippets"):
+                    snips.setdefault(sa._ref(i), i["snippets"])
+            audit_rows = [{**e, "snippets": snips.get(sa._ref(e), "")} for e in sa._live(open_round, avail)
+                          if e.get("answer") is None]
         suggestions = []
         if not hidden_reason:                    # names stay hidden whenever the queue is
             from . import prompts, speaker_memory
@@ -4144,6 +4198,10 @@ def create_app():
             total_items=len(items), proposals=proposals, manual=manual, decided=decided,
             manual_worth=manual_worth, manual_rest=manual_rest,
             gate=sq.summary(evidence), default_since="2026-10-01",
+            audit=audit, audit_open=open_round is not None, audit_rows=audit_rows,
+            audit_total=len(sa._live(open_round, avail)) if open_round else 0,
+            audit_rid=open_round.get("id", "") if open_round else "",
+            audit_hidden=bool(hidden_reason),
             rolodex_suggestions=suggestions, rolodex_path=CONFIG.rolodex_path,
         )
 
@@ -4188,6 +4246,25 @@ def create_app():
             ok, msg = sq.leave_unresolved(aid, label)
         else:
             ok, msg = sq.assign(aid, label, request.form.get("name", ""))
+        return _speakers_back(msg, "ok" if ok else "err")
+
+    @app.post("/speakers/audit/start")
+    def speakers_audit_start():
+        from . import speaker_audit as sa, speaker_queue as sq
+        items, hidden_reason = sq.countable(sq.load())
+        if hidden_reason:
+            return _speakers_back(hidden_reason, "err")
+        ok, msg = sa.start(items)
+        return _speakers_back(msg, "ok" if ok else "err")
+
+    @app.post("/speakers/audit/answer")
+    def speakers_audit_answer():
+        from . import speaker_audit as sa, speaker_queue as sq
+        _, hidden_reason = sq.countable(sq.load())
+        if hidden_reason:
+            return _speakers_back(hidden_reason, "err")
+        ok, msg = sa.answer(request.form.get("eid", ""), request.form.get("verdict", ""),
+                           rid=request.form.get("rid", ""))
         return _speakers_back(msg, "ok" if ok else "err")
 
     @app.post("/speakers/undo")

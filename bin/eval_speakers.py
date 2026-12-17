@@ -14,7 +14,9 @@ resolver would auto-resolve.
     python bin/eval_speakers.py --score FILE      # a filled sheet or the /speakers queue file
         Score the filled sheet against the gate: >= 30 judged auto-resolved
         labels, precision >= 95%, and 0 wrong among calendar-2p labels.
-        "unsure" and unjudged items count against precision.
+        "unsure" and unjudged items count against precision. For a queue file,
+        also prints the /speakers spot-check result (advisory; it does not change
+        the gate) from the speaker-audit.json beside it.
 
 PRIVACY: the sheet holds names and transcript snippets. It is written under
 ~/.cache/transcript-analyzer/ (never the repo). Stdout carries counts only.
@@ -113,6 +115,15 @@ def format_score(s: dict) -> str:
     return "\n".join(lines)
 
 
+def _audit_line(path: Path, kept: list[dict]) -> str:
+    """Spot-check result from the audit file beside the queue (R2); advisory, never changes the gate."""
+    from analyzer import speaker_audit as sa
+    data = sa.load(path)
+    avail = sa.avail_of(kept)
+    rnd = sa.latest_done(data, avail) or sa.current(data, avail)
+    return sa.format_summary(sa.summary(rnd, avail))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--since", type=date.fromisoformat, help="only files with meeting_date on/after YYYY-MM-DD")
@@ -121,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--score", metavar="FILE", help="score a filled-in review sheet")
     args = ap.parse_args(argv)
 
+    audit_line = ""
     if args.score:
         try:
             items = json.loads(Path(args.score).expanduser().read_text(encoding="utf-8"))
@@ -134,11 +146,14 @@ def main(argv: list[str] | None = None) -> int:
             if err:
                 print(err, file=sys.stderr)
                 return 2
+            audit_line = _audit_line(Path(args.score).expanduser().with_name("speaker-audit.json"), kept)
             items = speaker_queue.gate_items(kept)
         elif not isinstance(items, list):
             print("review sheet must be a JSON list or a speaker-queue object", file=sys.stderr)
             return 2
         print(format_score(score(items)))
+        if audit_line:
+            print(audit_line)
         return 0
 
     code, report = rs.run(since=args.since, apply=False, no_llm=False, fetch_missing=args.fetch_missing)

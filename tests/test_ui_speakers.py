@@ -358,3 +358,124 @@ def test_rolodex_card_hidden_when_queue_is_hidden(env, client, qpath):
     html = client.get("/speakers").get_data(as_text=True)
     assert "sidecar unreadable" in html
     assert "Suggested rolodex additions" not in html and "Jordan Park" not in html
+
+
+# ------------------------------------------------------------------ R2 spot check
+
+from analyzer import speaker_audit as sa  # noqa: E402
+
+_NAMES = ["Alex Rivera", "Blair Chen", "Casey Moore", "Drew Patel", "Emery Stone", "Finley Ross",
+          "Gray Lopez", "Harper Quinn", "Indy Walsh", "Jules Hart", "Kai Bell", "Lane Cole"]
+
+
+@pytest.fixture
+def apath(tmp_path, monkeypatch):
+    p = tmp_path / "cache" / "speaker-audit.json"
+    monkeypatch.setattr(sa, "_AUDIT_PATH", p)
+    return p
+
+
+def judged_queue(tmp_path, qpath, n=14):
+    files = []
+    items = []
+    for i in range(n):
+        f = tmp_path / f"a{i}.txt"
+        f.write_text("body", encoding="utf-8")
+        files.append(f)
+        items.append({"id": f"id{i:02d}", "label": "Speaker 1", "kind": "proposal", "tier": "A",
+                      "proposed": _NAMES[i % len(_NAMES)], "source": "calendar-llm", "path": str(f),
+                      "snippets": f"Speaker 1: line {i}", "verdict": "wrong" if i < 3 else "right",
+                      "decided_at": "t", "invitees": []})
+    sq.save({"version": 1, "scanned_at": "t", "items": items}, qpath)
+    return files
+
+
+def test_page_shows_spot_check_not_run_and_start_button(client, apath, tmp_path, qpath):
+    judged_queue(tmp_path, qpath)
+    html = client.get("/speakers").get_data(as_text=True)
+    assert 'id="sp-audit-h"' in html and "Start spot check" in html and "Spot check not run" in html
+
+
+def test_start_then_answer_all_updates_gate_line(client, apath, tmp_path, qpath):
+    files = judged_queue(tmp_path, qpath)
+    before = [f.read_bytes() for f in files], qpath.read_bytes()
+    msg, ft = flash_of(client.post("/speakers/audit/start"))
+    assert ft == "ok" and "started" in msg
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Restart spot check" in html and "Spot check in progress" in html
+    assert 'action="/speakers/audit/answer"' in html
+    rnd = sa.load(apath)["rounds"][-1]
+    assert "calendar-llm" not in html.split('id="sp-audit-h"')[1].split('id="sp-prop-h"')[0]
+    for e in rnd["entries"]:
+        msg, ft = flash_of(client.post("/speakers/audit/answer", data={"rid": rnd["id"], "eid": e["eid"], "verdict": e["expected"]}))
+        assert ft == "ok"
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "replays agree (100%)" in html and ">OK<" in html.replace("<strong>OK</strong>", ">OK<")
+    assert ([f.read_bytes() for f in files], qpath.read_bytes()) == before     # audit never touches queue or analyses
+
+
+def test_accepted_decoy_shows_warning(client, apath, tmp_path, qpath):
+    judged_queue(tmp_path, qpath)
+    client.post("/speakers/audit/start")
+    for e in sa.load(apath)["rounds"][-1]["entries"]:
+        client.post("/speakers/audit/answer", data={"rid": sa.load(apath)["rounds"][-1]["id"], "eid": e["eid"],
+                                                    "verdict": "right" if e["kind"] == "decoy" else e["expected"]})
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "WARNING: verdicts may be inflated" in html and "decoys accepted" in html
+
+
+def test_start_refused_when_too_few_judged(client, apath, tmp_path, qpath):
+    judged_queue(tmp_path, qpath, n=3)
+    msg, ft = flash_of(client.post("/speakers/audit/start"))
+    assert ft == "err" and "judge more" in msg and not apath.exists()
+
+
+def test_answer_errors_flash(client, apath, tmp_path, qpath):
+    judged_queue(tmp_path, qpath)
+    assert flash_of(client.post("/speakers/audit/answer", data={"eid": "0", "verdict": "right"}))[1] == "err"
+    client.post("/speakers/audit/start")
+    rid = sa.load(apath)["rounds"][-1]["id"]
+    assert flash_of(client.post("/speakers/audit/answer", data={"rid": rid, "eid": "0", "verdict": "bogus"}))[1] == "err"
+    assert flash_of(client.post("/speakers/audit/answer", data={"rid": rid, "eid": "zz", "verdict": "right"}))[1] == "err"
+    msg, ft = flash_of(client.post("/speakers/audit/answer", data={"eid": "0", "verdict": "right"}))   # no rid: stale form
+    assert ft == "err" and "restarted" in msg
+    assert all(e["answer"] is None for e in sa.load(apath)["rounds"][-1]["entries"])
+    assert flash_of(client.post("/speakers/audit/answer", data={}))[1] == "err"
+
+
+def test_unreadable_sidecar_hides_audit_and_refuses_start(env, client, apath, tmp_path, qpath):
+    judged_queue(tmp_path, qpath)
+    client.post("/speakers/audit/start")
+    env.w.config.file_tags_path.write_text("{bad", encoding="utf-8")
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Start spot check" not in html and "Restart spot check" not in html
+    assert 'action="/speakers/audit/answer"' not in html
+    msg, ft = flash_of(client.post("/speakers/audit/start"))
+    assert ft == "err" and "unreadable" in msg
+
+
+def test_personal_row_leaves_open_round_without_blocking(env, client, apath, tmp_path, qpath):
+    judged_queue(tmp_path, qpath)
+    client.post("/speakers/audit/start")
+    rnd = sa.load(apath)["rounds"][-1]
+    gone = rnd["entries"][0]["id"]
+    env.w.config.file_tags_path.write_text(json.dumps({gone: {"scope": "personal"}}), encoding="utf-8")
+    html = client.get("/speakers").get_data(as_text=True)
+    assert f"id{gone}" not in html
+    shown = html.count('action="/speakers/audit/answer"')
+    assert shown == len(rnd["entries"]) - sum(1 for e in rnd["entries"] if e["id"] == gone)
+
+
+def test_hostile_name_and_snippet_escaped_in_spot_check(client, apath, tmp_path, qpath):
+    judged_queue(tmp_path, qpath)
+    data = sq.load(qpath)
+    for i in data["items"]:
+        i["snippets"] = f"Speaker 1: {HOSTILE}"
+    sq.save(data, qpath)
+    client.post("/speakers/audit/start")
+    rnd = sa.load(apath)
+    for e in rnd["rounds"][-1]["entries"][:1]:
+        e["shown"] = HOSTILE
+    sa.save(rnd, apath)
+    html = client.get("/speakers").get_data(as_text=True)
+    assert HOSTILE not in html and "&lt;script&gt;" in html

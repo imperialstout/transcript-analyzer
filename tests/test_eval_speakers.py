@@ -124,3 +124,38 @@ def test_score_queue_refuses_when_sidecar_unreadable(workcall, tmp_path, capsys)
     queue = tmp_path / "q.json"
     queue.write_text(json.dumps({"version": 1, "items": [dict(item("right"), kind="proposal")]}), encoding="utf-8")
     assert ev.main(["--score", str(queue)]) == 2
+
+
+def _judged_queue(tmp_path, n=30):
+    items = [dict(item("wrong" if k < 3 else "right"), id=f"a{k:02d}", kind="proposal",
+                  proposed=f"Person{k % 12} Name", snippets=f"Speaker 1: line {k}", decided_at="t")
+             for k in range(n)]
+    queue = tmp_path / "q.json"
+    queue.write_text(json.dumps({"version": 1, "scanned_at": "x", "items": items}), encoding="utf-8")
+    return queue, items
+
+
+def test_score_queue_reports_spot_check_not_run(workcall, tmp_path, capsys):
+    queue, _ = _judged_queue(tmp_path)
+    assert ev.main(["--score", str(queue)]) == 0
+    assert "spot check:      not run" in capsys.readouterr().out
+
+
+def test_score_queue_prints_failed_spot_check_but_gate_is_unchanged(workcall, tmp_path, capsys):
+    from analyzer import speaker_audit as sa
+    queue, items = _judged_queue(tmp_path)
+    audit = tmp_path / "speaker-audit.json"
+    assert sa.start(items, path=audit)[0]
+    for e in sa.load(audit)["rounds"][-1]["entries"]:
+        sa.answer(e["eid"], "right" if e["kind"] == "decoy" else e["expected"], path=audit)
+    assert ev.main(["--score", str(queue)]) == 0
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "decoys accepted" in out
+    assert ("PASS" in out) == ("PASS" in ev.score([i for i in items if i["verdict"]])["gate"])
+
+
+def test_score_sheet_list_has_no_spot_check_line(tmp_path, capsys):
+    sheet = tmp_path / "s.json"
+    sheet.write_text(json.dumps([item("right")]), encoding="utf-8")
+    assert ev.main(["--score", str(sheet)]) == 0
+    assert "spot check" not in capsys.readouterr().out

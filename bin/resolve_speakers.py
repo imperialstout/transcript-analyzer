@@ -44,7 +44,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analyzer import calendar_reader, file_tags, frontmatter, plaud_intake, prompts, speaker_pick, speakers  # noqa: E402
+from analyzer import calendar_health, calendar_reader, file_tags, frontmatter, plaud_intake, prompts, speaker_pick, speakers  # noqa: E402
 from analyzer import filesystem, speaker_memory, speaker_queue  # noqa: E402
 from analyzer import manifest as manifest_mod  # noqa: E402
 from analyzer.config import CONFIG  # noqa: E402
@@ -221,6 +221,7 @@ def run(
         work.append(item)
 
     if not work:
+        calendar_health.record(calendar_health.IDLE, source="resolver")
         return 0, report
     if not CONFIG.self_name:
         report["fatal"] = "SELF_NAME is not set (add it to ~/.config/transcript-analyzer/.env)"
@@ -231,8 +232,11 @@ def run(
     hi = max(i["window"][1] for i in work).astimezone(timezone.utc).date() + timedelta(days=1)
     fetch = calendar_reader.fetch_events(lo, hi)
     report["calendar"] = fetch.status
+    calendar_health.record(fetch.status, source="resolver", detail=fetch.detail,
+                           events=len(fetch.events), files_waiting=len(work))
     if fetch.status != "ok":
-        report["fatal"] = f"calendar unavailable ({fetch.status}); nothing was written"
+        report["fatal"] = (f"calendar unavailable ({fetch.status}); nothing was written; "
+                           f"{len(work)} file{'s' if len(work) != 1 else ''} skipped")
         return 3, report
 
     tz = datetime.now().astimezone().tzinfo
@@ -388,7 +392,7 @@ def format_report(r: dict, *, verbose: bool = False) -> str:
     c, sk = r["counts"], r["skipped"]
     lines = [
         f"RESOLVE SPEAKERS ({r['mode'].upper()})",
-        f"  calendar: {r['calendar'] or 'not queried'}",
+        "  calendar: " + (r["calendar"] or ("not queried" if r.get("fatal") else "not queried (no file needed it)")),
         f"  scanned analyses:             {c['scanned']}",
         f"  no unresolved labels:         {c['no_labels']}",
         f"  unchanged (already resolved): {c['unchanged']}",

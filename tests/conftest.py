@@ -46,6 +46,7 @@ os.environ["ROUTING_PROFILE"] = "work"
 os.environ["SHAREABLE_PASS"] = "true"
 
 from analyzer import brief_state  # noqa: E402
+from analyzer import calendar_health  # noqa: E402
 from analyzer import claude_cli  # noqa: E402
 from analyzer import config as cfg_mod  # noqa: E402
 from analyzer import drive_client  # noqa: E402
@@ -367,6 +368,7 @@ def workcall(tmp_path, monkeypatch):
     monkeypatch.setattr(brief_state, "_STATE_PATH", w.state_path)
     monkeypatch.setattr(speaker_memory, "_MEMORY_PATH", tmp_path / "state" / "speaker-memory.json")
     monkeypatch.setattr(speaker_queue, "_QUEUE_PATH", tmp_path / "state" / "speaker-queue.json")
+    monkeypatch.setattr(calendar_health, "_HEALTH_PATH", tmp_path / "state" / "calendar-health.json")
     monkeypatch.setattr(program_pulse, "_OVERRIDES_PATH", tmp_path / "state" / "program-overrides.json")
     monkeypatch.setattr(ui, "_PROGRAM_OVERRIDES_PATH", tmp_path / "state" / "program-overrides.json")
     monkeypatch.setattr(ui, "_ENV_PATH", tmp_path / "state" / "ui.env")

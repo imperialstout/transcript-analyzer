@@ -569,3 +569,42 @@ def test_fewshot_pool_built_once_per_run_and_excludes_each_file(env, tmp_path, m
     assert rc == 0 and len(env.pick_kws) == 2
     assert len(calls) == 1
     assert sorted(len(kw["examples"]) for kw in env.pick_kws) == [0, 1]
+
+
+def _health():
+    from analyzer import calendar_health
+    return calendar_health.load()
+
+
+def test_denied_records_health_with_skipped_count(env, capsys):
+    env.fetch = lambda s, e: CalendarFetch("denied", detail="calendar access not granted")
+    env.add()
+    rc, out = env.run("--no-llm", capsys=capsys)
+    assert rc == 3 and "1 file skipped" in out
+    q = _health()["query"]
+    assert q["status"] == "denied" and q["files_skipped"] == 1 and q["source"] == "resolver"
+    assert TITLE not in json.dumps(_health()) and OTHER not in json.dumps(_health())
+
+
+def test_ok_run_records_event_count(env):
+    env.add()
+    env.run("--no-llm")
+    q = _health()["query"]
+    assert q["status"] == "ok" and q["events"] == 1 and q["files_waiting"] == 1
+
+
+def test_nothing_to_resolve_is_idle_not_a_failure(env, capsys):
+    rc, out = env.run(capsys=capsys)             # no analyses at all
+    assert rc == 0 and "not queried (no file needed it)" in out
+    d = _health()
+    assert d["run"]["status"] == "idle" and d["query"] is None and env.fetch_calls == []
+
+
+def test_idle_run_keeps_earlier_failure_visible(env):
+    env.fetch = lambda s, e: CalendarFetch("timeout", detail="calendar_fetch exceeded 30s")
+    f = env.add()
+    env.run("--no-llm")
+    f.unlink()
+    env.run("--no-llm")                          # now nothing to resolve
+    d = _health()
+    assert d["run"]["status"] == "idle" and d["query"]["status"] == "timeout"

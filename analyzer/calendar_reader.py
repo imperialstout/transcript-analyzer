@@ -441,6 +441,8 @@ def probe_main(argv: list[str]) -> int:
     today = date.today()
     start, end = today - timedelta(days=args.days), today + timedelta(days=args.days)
     fetched = fetch_events(start, end)
+    from . import calendar_health
+    calendar_health.record(fetched.status, source="probe", detail=fetched.detail, events=len(fetched.events))
     print(f"range: {start.isoformat()} to {end.isoformat()}")
     print(f"status: {fetched.status}")
     if fetched.detail:

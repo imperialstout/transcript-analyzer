@@ -463,7 +463,9 @@ def test_personal_row_leaves_open_round_without_blocking(env, client, apath, tmp
     html = client.get("/speakers").get_data(as_text=True)
     assert f"id{gone}" not in html
     shown = html.count('action="/speakers/audit/answer"')
-    assert shown == len(rnd["entries"]) - sum(1 for e in rnd["entries"] if e["id"] == gone)
+    # A decoy whose name-donor row went personal leaves the round too.
+    left = sum(1 for e in rnd["entries"] if e["id"] == gone or (e.get("donor") and e["donor"][0] == gone))
+    assert shown == len(rnd["entries"]) - left
 
 
 def test_hostile_name_and_snippet_escaped_in_spot_check(client, apath, tmp_path, qpath):
@@ -479,3 +481,15 @@ def test_hostile_name_and_snippet_escaped_in_spot_check(client, apath, tmp_path,
     sa.save(rnd, apath)
     html = client.get("/speakers").get_data(as_text=True)
     assert HOSTILE not in html and "&lt;script&gt;" in html
+
+
+def test_calendar_health_line_on_page(client):
+    from analyzer import calendar_health as ch
+    assert "never queried" in client.get("/speakers").get_data(as_text=True)
+    ch.record("denied", source="resolver", files_waiting=7)
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Calendar: denied" in html and "7 files skipped" in html
+    assert 'id="sp-cal-health" class="ta-flash ta-flash-err"' in html and "Privacy &amp; Security" in html
+    ch.record("ok", source="resolver", events=12)
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Calendar: ok" in html and "ta-flash-err\" role=\"alert\" style=\"font-size:12px" not in html

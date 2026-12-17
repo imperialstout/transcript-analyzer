@@ -3257,6 +3257,11 @@ _SPEAKERS_BODY = """\
     {% if scanned_at %}Last scanned {{ scanned_at }}.{% else %}Never scanned.{% endif %}
     {% if not total_items %}Run a scan to propose names for "Speaker N" labels from your calendar; nothing is written until you mark a proposal Right or assign a name.{% endif %}
   </p>
+  <p id="sp-cal-health" {% if cal.level == 'fail' %}class="ta-flash ta-flash-err" role="alert"{% else %}role="status"{% endif %} style="font-size:12px;margin:0 0 12px">
+    {{ cal.line }}
+    {% if cal.hint %}<br><span class="ta-muted">{{ cal.hint }}</span>{% endif %}
+    {% if cal.detail %}<span class="ta-muted"> ({{ cal.detail }})</span>{% endif %}
+  </p>
   <form method="post" action="/speakers/scan" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
     <div class="ta-field" style="margin:0">
       <label for="sp-since">Since</label>
@@ -4160,7 +4165,7 @@ def create_app():
 
     @app.get("/speakers")
     def speakers_page():
-        from . import speaker_queue as sq
+        from . import calendar_health, speaker_queue as sq
         data = sq.load()
         items, hidden_reason = sq.visible(data)
         proposals = [i for i in items if i.get("kind") == "proposal" and (sq._is_open(i) or sq.is_pending(i))]
@@ -4195,6 +4200,7 @@ def create_app():
             _SPEAKERS_BODY, page="speakers",
             flash=request.args.get("flash", ""), flash_type=request.args.get("ft", "ok"),
             hidden_reason=hidden_reason, scanned_at=data.get("scanned_at"),
+            cal=calendar_health.summary(),
             total_items=len(items), proposals=proposals, manual=manual, decided=decided,
             manual_worth=manual_worth, manual_rest=manual_rest,
             gate=sq.summary(evidence), default_since="2026-10-01",

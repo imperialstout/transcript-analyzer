@@ -18,6 +18,10 @@ from . import claude_cli
 from .config import CONFIG
 
 
+# Bump when the prompt or validation changes, so verdicts can be compared across revisions.
+PICKER_REV = 2
+
+
 @dataclass
 class Pick:
     label: str
@@ -39,6 +43,9 @@ _BARE_FOLLOW_MAX = 4
 _NOTE_LINES_MAX = 5
 _NOTE_CHARS_MAX = 400
 _CHUNK_SEP = "\n---\n"
+_EXAMPLES_MAX = 6
+_EXAMPLE_SNIPPET_CHARS = 300
+_EXAMPLES_TOTAL_CHARS = 2500
 
 
 def _norm(s: str) -> str:
@@ -103,8 +110,55 @@ def extract_snippets(
     return out
 
 
+_EXAMPLE_TOKEN = "[SPEAKER]"
+_EXAMPLE_SKIP = ("---", "===", "Candidates:")
+_EXAMPLES_HEADER = (
+    "Past decisions a person confirmed in other recordings (to show the kind of "
+    "evidence that identifies a speaker; they are not evidence about this "
+    "transcript, and their names count only if on the candidate list):"
+)
+
+
+def _example_text(ex: dict) -> str | None:
+    name, snippet = str(ex.get("name") or "").strip(), str(ex.get("snippet") or "").strip()
+    if not name or not snippet:
+        return None
+    # Labels are arbitrary per recording: "Speaker 1" there is not "Speaker 1" here.
+    words = str(ex.get("label") or "").split()
+    pat = re.compile(r"(?<!\w)" + r"\s+".join(map(re.escape, words)) + r"(?!\w)", re.IGNORECASE) if words else None
+    lines = []
+    for line in snippet[:_EXAMPLE_SNIPPET_CHARS].splitlines():
+        # Lines that mimic the prompt's own structure could be read as instructions.
+        if line.lstrip().startswith(_EXAMPLE_SKIP):
+            continue
+        lines.append("> " + (pat.sub(_EXAMPLE_TOKEN, line) if pat else line))
+    if not lines:
+        return None
+    return f"--- {_EXAMPLE_TOKEN} was {name}:\n" + "\n".join(lines)
+
+
+def _examples_block(examples) -> list[str]:
+    """Past confirmed decisions, capped by count, per-snippet and total size (header included)."""
+    out: list[str] = []
+    used = len(_EXAMPLES_HEADER) + 2          # the blank line, the header, and their newlines
+    for ex in examples or []:
+        if len(out) >= _EXAMPLES_MAX or not isinstance(ex, dict):
+            break
+        text = _example_text(ex)
+        if text is None:
+            continue
+        if used + len(text) + 1 > _EXAMPLES_TOTAL_CHARS:
+            break
+        out.append(text)
+        used += len(text) + 1
+    if not out:
+        return []
+    return ["", _EXAMPLES_HEADER, *out]
+
+
 def build_prompt(
-    snippets: dict[str, str], candidates: list[str], rolodex_notes: dict[str, str]
+    snippets: dict[str, str], candidates: list[str], rolodex_notes: dict[str, str],
+    examples: list[dict] | None = None,
 ) -> str:
     parts = [
         "Identify which person each speaker label refers to.",
@@ -120,6 +174,7 @@ def build_prompt(
         "- Prefer \"unresolved\" when unsure. A wrong name is worse than none.",
         "- Use confidence \"high\" only when the quote directly shows who the "
         "speaker is (for example being addressed or introducing themselves).",
+        *_examples_block(examples),
         "",
         "Candidates:",
     ]
@@ -218,6 +273,7 @@ def pick_speakers(
     *,
     rolodex_text: str = "",
     model: str | None = None,
+    examples: list[dict] | None = None,
 ) -> list[Pick]:
     """Never raises; makes no LLM call when there is nothing to ground a pick on."""
     snippets = extract_snippets(transcript, labels)
@@ -227,7 +283,7 @@ def pick_speakers(
         return unresolved
     try:
         data = claude_cli.run_claude_p(
-            build_prompt(present, candidates, _notes_for(candidates, rolodex_text)),
+            build_prompt(present, candidates, _notes_for(candidates, rolodex_text), examples),
             model=model or CONFIG.classifier_model,
             system=_SYSTEM,
             timeout=120,

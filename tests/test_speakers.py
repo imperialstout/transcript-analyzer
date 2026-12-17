@@ -729,3 +729,85 @@ def test_last_first_flip_negatives_left_alone(display):
 def test_event_attendee_names_uses_canonical_names():
     people = [att("Roeder, Brett", ""), att("Colin Oneill", "")]
     assert speakers.event_attendee_names(ev(attendees=people), ["Colin O'Neill"]) == ["Brett Roeder", "Colin O'Neill"]
+
+
+# ------------------------------------------------------------------ P7b: learned extras + confusions
+
+J = "Jordan Lee"
+P = "Pat Kim"
+
+
+def _picker(*picks, seen=None):
+    def pick(labels, cands):
+        if seen is not None:
+            seen.append(list(cands))
+        return [Pick(lbl, name, "q", "high") for lbl, name in picks]
+    return pick
+
+
+def test_resolve_signature_backward_compatible():
+    r = speakers.resolve(["Speaker 1"], [X], self_name=ME, sidecar_speakers={}, named_participants=[])
+    assert r.speakers == {"Speaker 1": X} and r.review == {} and r.review_with == {}
+
+
+def test_extras_join_the_candidate_pool_and_disable_2p():
+    seen = []
+    r = speakers.resolve(["Speaker 1"], [X], self_name=ME, sidecar_speakers={}, named_participants=[],
+                         pick_fn=_picker(("Speaker 1", X), seen=seen), extra_candidates=[J, "alex rivera", ME])
+    assert seen == [[X, J, ME]]                       # deduped, self not an "other"
+    assert r.speakers == {"Speaker 1": X} and r.sources["Speaker 1"] == "calendar-llm"
+
+
+def test_extras_without_picker_stay_unresolved_not_2p():
+    r = _res(["Speaker 1"], [X])
+    assert r.speakers == {"Speaker 1": X}
+    r = speakers.resolve(["Speaker 1"], [X], self_name=ME, sidecar_speakers={}, named_participants=[],
+                         extra_candidates=[J])
+    assert r.speakers == {} and r.unresolved == ["Speaker 1"]
+
+
+def test_pick_of_learned_extra_goes_to_review_not_auto():
+    r = speakers.resolve(["Speaker 1"], [X, P], self_name=ME, sidecar_speakers={}, named_participants=[],
+                         pick_fn=_picker(("Speaker 1", J)), extra_candidates=[J])
+    assert r.speakers == {} and r.unresolved == []
+    assert r.review == {"Speaker 1": J} and r.review_sources == {"Speaker 1": "calendar-llm"}
+    assert J not in r.reasons["Speaker 1"] and "review" in r.reasons["Speaker 1"]
+
+
+def test_only_extra_with_no_invitees_is_review_not_2p():
+    r = speakers.resolve(["Speaker 1"], [], self_name=ME, sidecar_speakers={}, named_participants=[],
+                         extra_candidates=[J])
+    assert r.speakers == {} and r.review == {"Speaker 1": J} and r.review_sources["Speaker 1"] == "calendar-2p"
+
+
+@pytest.mark.parametrize("pair", [(X, J), (J, X), ("álex rivera", P)])
+def test_confused_pick_goes_to_review_with_note(pair):
+    conf = [{"proposed": pair[0], "actual": pair[1], "count": 1}]
+    r = speakers.resolve(["Speaker 1", "Speaker 2"], [X, P, J], self_name=ME, sidecar_speakers={},
+                         named_participants=[], pick_fn=_picker(("Speaker 1", X)), confusions=conf)
+    assert r.speakers == {} and r.review == {"Speaker 1": X}
+    assert r.review_with["Speaker 1"] == [pair[1] if speakers._fold(pair[0]) == speakers._fold(X) else pair[0]]
+    assert X not in r.reasons["Speaker 1"] and pair[1] not in r.reasons["Speaker 1"]
+    assert r.unresolved == ["Speaker 2"]
+
+
+def test_unrelated_confusion_does_not_block_a_pick():
+    conf = [{"proposed": P, "actual": J, "count": 1}]
+    r = speakers.resolve(["Speaker 1"], [X, P, J], self_name=ME, sidecar_speakers={}, named_participants=[],
+                         pick_fn=_picker(("Speaker 1", X)), confusions=conf)
+    assert r.speakers == {"Speaker 1": X} and r.review == {}
+
+
+def test_any_series_confusion_blocks_2p():
+    conf = [{"proposed": P, "actual": J, "count": 1}]
+    r = speakers.resolve(["Speaker 1"], [X], self_name=ME, sidecar_speakers={}, named_participants=[],
+                         confusions=conf)
+    assert r.speakers == {} and r.review == {"Speaker 1": X}
+    assert r.review_sources == {"Speaker 1": "calendar-2p"} and r.review_with["Speaker 1"] == []
+
+
+def test_review_respects_collision_rule():
+    r = speakers.resolve(["Speaker 1", "Speaker 2"], [X, P], self_name=ME, sidecar_speakers={},
+                         named_participants=[], pick_fn=_picker(("Speaker 1", J), ("Speaker 2", J)),
+                         extra_candidates=[J])
+    assert r.review == {} and r.unresolved == ["Speaker 1", "Speaker 2"]

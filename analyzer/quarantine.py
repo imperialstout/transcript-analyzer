@@ -328,7 +328,7 @@ def apply(p: Plan) -> Result:
             r.failed.append(f"alerts ({_err(e)})")
     n = speaker_queue.drop(p.aid)
     if n is None:
-        r.failed.append("speaker-review queue unreadable; its items were not dropped")
+        r.failed.append("speaker-review queue unreadable, or it or speaker memory could not be updated; its items were not dropped")
     elif n:
         r.done.append(f"{n} speaker-review item(s) dropped")
     return r

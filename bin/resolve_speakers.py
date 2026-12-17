@@ -45,7 +45,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from analyzer import calendar_reader, file_tags, frontmatter, plaud_intake, prompts, speaker_pick, speakers  # noqa: E402
-from analyzer import filesystem  # noqa: E402
+from analyzer import filesystem, speaker_memory, speaker_queue  # noqa: E402
 from analyzer import manifest as manifest_mod  # noqa: E402
 from analyzer.config import CONFIG  # noqa: E402
 
@@ -142,7 +142,7 @@ def _recording_window(key: str, *, fetch_missing: bool):
 
 def run(
     *, since: date | None = None, apply: bool = False, no_llm: bool = False,
-    limit: int | None = None, fetch_missing: bool = False,
+    limit: int | None = None, fetch_missing: bool = False, queue_path: Path | None = None,
 ) -> tuple[int, dict]:
     """Scan, match and (with apply) write. Returns (exit_code, report)."""
     report: dict = {
@@ -240,11 +240,15 @@ def run(
     rolodex = prompts.load_rolodex()
     self_name = CONFIG.self_name
     personal_cals = CONFIG.personal_calendars
+    memory = speaker_memory.load()
+    # Scope-filtered once per run; each file only filters out itself and orders by series.
+    pool = (speaker_queue.fewshot_pool(speaker_queue.load(queue_path))
+            if CONFIG.speaker_fewshot and not no_llm else None)
 
     for item in work:
         _process(item, fetch.events, report, apply=apply, no_llm=no_llm, tz=tz,
                  known_names=known_names, rolodex=rolodex, self_name=self_name,
-                 personal_cals=personal_cals, manifest=manifest)
+                 personal_cals=personal_cals, manifest=manifest, memory=memory, pool=pool)
     return (1 if report["errors"] else 0), report
 
 
@@ -260,14 +264,15 @@ def _suggestions(events, self_name, known_names) -> list[str]:
 
 
 def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, self_name,
-             personal_cals, manifest) -> None:
+             personal_cals, manifest, memory=None, pool=None) -> None:
     counts, skipped = report["counts"], report["skipped"]
     aid, labels, text = item["aid"], item["labels"], item["text"]
     entry = {"id": aid, "key": item["key"], "tier": None, "resolved": {}, "sources": {},
              "suggestions": [], "status": "",
              # Queue-only extras (speaker_queue.scan); never printed by format_report.
              "path": str(item["path"]), "meeting_date": item["day"].isoformat() if item["day"] else "",
-             "unresolved": [], "blocked": list(getattr(labels, "blocked", [])), "choices": []}
+             "unresolved": [], "blocked": list(getattr(labels, "blocked", [])), "choices": [],
+             "series": "", "invitees": [], "review": {}, "review_sources": {}, "review_with": {}}
     report["files"].append(entry)
 
     match = speakers.match_event(item["window"], events, tzinfo_local=tz)
@@ -291,6 +296,10 @@ def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, s
 
     event = match.event
     attendees = speakers.event_attendee_names(event, known_names)
+    series = speaker_memory.series_id(event.title)
+    entry["series"], entry["invitees"] = series, list(attendees)
+    memory = memory if memory is not None else speaker_memory.load()
+    extras = speaker_memory.extra_attendees(series, data=memory)
     meta = item["meta"]
     model_participants = meta.get("participants_model") or meta.get("participants") or []
     named = [p for p in (model_participants if isinstance(model_participants, list) else [])
@@ -303,19 +312,27 @@ def _process(item, events, report, *, apply, no_llm, tz, known_names, rolodex, s
         def pick_fn(lbls, cands):
             if "t" not in cache:
                 cache["t"] = _source_transcript(item["key"]) or item["body"]
-            return speaker_pick.pick_speakers(cache["t"], lbls, cands, rolodex_text=rolodex)
+            examples = (speaker_queue.fewshot_examples(series, exclude_id=item["aid"], pool=pool)
+                        if pool is not None else [])
+            return speaker_pick.pick_speakers(cache["t"], lbls, cands, rolodex_text=rolodex,
+                                              examples=examples)
 
     res = speakers.resolve(
         labels, attendees, self_name=self_name, sidecar_speakers=item["sidecar"],
         named_participants=named, pick_fn=pick_fn,
+        extra_candidates=extras, confusions=speaker_memory.confusions_for(series, data=memory),
     )
-    for label in res.unresolved:
+    for label in [*res.unresolved, *res.review]:
         report["unresolved"][res.reasons.get(label, "unresolved")] += 1
     entry["unresolved"] = list(res.unresolved)
-    entry["choices"] = _suggestions([event], self_name, known_names)
+    # Review labels are queue proposals only; they never reach the apply path below.
+    entry["review"], entry["review_sources"] = dict(res.review), dict(res.review_sources)
+    entry["review_with"] = {k: list(v) for k, v in res.review_with.items()}
+    choices = _suggestions([event], self_name, known_names)
+    entry["choices"] = choices + [x for x in extras if speakers._fold(x) not in {speakers._fold(c) for c in choices}]
     new_labels = {k: v for k, v in res.speakers.items() if res.sources.get(k) != "manual"}
     if not new_labels:
-        entry["status"] = "unresolved"
+        entry["status"] = "review" if res.review else "unresolved"
         return
 
     try:
@@ -444,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     code, report = run(
         since=args.since, apply=args.apply, no_llm=args.no_llm,
         limit=args.limit, fetch_missing=args.fetch_missing,
+        queue_path=Path(args.queue).expanduser() if args.queue else None,
     )
     print(format_report(report, verbose=args.verbose))
     if args.queue is not None and code not in (2, 3):

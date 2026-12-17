@@ -111,6 +111,8 @@ class Config:
     # The reader's own name (SELF_NAME), excluded from calendar-based speaker
     # resolution. Empty by default: the repo is public, so each machine's .env sets it.
     self_name: str
+    # SPEAKER_FEWSHOT: show the speaker picker past confirmed /speakers decisions as examples.
+    speaker_fewshot: bool
     # Extra args appended to every `claude -p` call — primarily to disable tool
     # use so the run is pure single-turn text generation. Flag names vary by CLI
     # version; override via CLAUDE_EXTRA_ARGS (shell-quoted) without a code edit.
@@ -173,6 +175,7 @@ CONFIG = Config(
         t.strip() for t in os.environ.get("PERSONAL_CALENDARS", "").split(",") if t.strip()
     ],
     self_name=os.environ.get("SELF_NAME", "").strip(),
+    speaker_fewshot=_bool("SPEAKER_FEWSHOT", True),
     claude_extra_args=shlex.split(
         os.environ.get("CLAUDE_EXTRA_ARGS", '--allowed-tools ""')
     ),

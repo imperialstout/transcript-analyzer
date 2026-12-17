@@ -695,3 +695,297 @@ def test_undo_left_refuses_when_sidecar_now_has_a_name(env, qpath):
     file_tags.set(AID, speakers={"Speaker 1": "Casey Ng"})
     assert sq.undo(AID, "Speaker 1", path=qpath)[0] is False
     assert file_tags.load_strict()[AID]["speakers"] == {"Speaker 1": "Casey Ng"}
+
+
+# ------------------------------------------------------------------ P7b: decisions feed speaker memory
+
+from analyzer import speaker_memory as smem  # noqa: E402
+from test_resolve_speakers import ME  # noqa: E402
+
+SERIES = smem.series_id(TITLE)
+
+
+def three_person(env):
+    env.fetch = lambda s, e: CalendarFetch("ok", events=[event(attendees=[
+        det(ME, "sam.lee@example.test", is_self=True), det(OTHER, EMAIL), det("Pat Kim", "pat@example.test")])])
+
+
+def memory_empty():
+    return smem.load() == {"version": 1, "extra_attendees": {}, "confusions": {}, "variants": []}
+
+
+def test_scan_carries_series_invitees_and_picker_rev(env, qpath):
+    env.add()
+    (item,) = scan(env, qpath)["items"]
+    assert item["series"] == SERIES and item["invitees"] == [OTHER]
+    assert item["picker_rev"] == sq.speaker_pick.PICKER_REV == 2
+    assert smem.series_key(TITLE) not in qpath.read_text(encoding="utf-8").casefold()
+
+
+def test_tier_b_items_have_no_series(env, qpath):
+    tier_b(env)
+    env.add()
+    (item,) = scan(env, qpath)["items"]
+    assert item["series"] == "" and item["invitees"] == []
+
+
+def test_right_on_speaker_n_learns_nothing(env, qpath):
+    env.add()
+    scan(env, qpath)
+    assert sq.decide(AID, "Speaker 1", "right", path=qpath)[0]
+    assert memory_empty()
+
+
+def test_wrong_with_name_learns_extra_and_confusion_and_undo_reverses(env, qpath):
+    env.add()
+    scan(env, qpath)
+    assert sq.decide(AID, "Speaker 1", "wrong", name="Jordan Park", path=qpath)[0]
+    assert smem.extra_attendees(SERIES) == ["Jordan Park"]
+    assert smem.confusions_for(SERIES) == [{"proposed": OTHER, "actual": "Jordan Park", "count": 1}]
+    assert smem.variants() == []                         # "Speaker 1" is not a heard name
+    assert sq.undo(AID, "Speaker 1", path=qpath)[0]
+    assert memory_empty()
+    assert "learned" not in sq.load(qpath)["items"][0]
+
+
+def test_right_with_different_person_edit_learns_confusion(env, qpath):
+    env.add()
+    scan(env, qpath)
+    assert sq.decide(AID, "Speaker 1", "right", name="Jordan Park", path=qpath)[0]
+    assert smem.confusions_for(SERIES)[0]["actual"] == "Jordan Park"
+    assert smem.extra_attendees(SERIES) == ["Jordan Park"]
+
+
+def test_wrong_without_name_and_unsure_learn_nothing(env, qpath):
+    env.add()
+    scan(env, qpath)
+    assert sq.decide(AID, "Speaker 1", "unsure", path=qpath)[0]
+    assert sq.decide(AID, "Speaker 1", "wrong", path=qpath)[0]
+    assert memory_empty()
+
+
+def test_right_on_mangled_label_records_variant_and_undo_reverses(env, qpath):
+    env.add(analysis(participants="[Sam Lee, Alexx Riviera]", unresolved="[Alexx Riviera]"))
+    scan(env, qpath)
+    assert sq.decide(AID, "Alexx Riviera", "right", path=qpath)[0]
+    assert smem.variants() == [{"heard": "Alexx Riviera", "canonical": OTHER, "count": 1}]
+    assert smem.extra_attendees(SERIES) == []            # an invitee is never an "extra"
+    assert sq.undo(AID, "Alexx Riviera", path=qpath)[0]
+    assert memory_empty()
+
+
+def test_assign_learns_extra_only_for_non_invitees(env, qpath):
+    three_person(env)
+    env.add()
+    (item,) = scan(env, qpath)["items"]
+    assert item["kind"] == "manual" and item["series"] == SERIES
+    assert sq.assign(AID, "Speaker 1", "Pat Kim", path=qpath)[0]
+    assert memory_empty()
+    assert sq.undo(AID, "Speaker 1", path=qpath)[0]
+    assert sq.assign(AID, "Speaker 1", "Jordan Park", path=qpath)[0]
+    assert smem.extra_attendees(SERIES) == ["Jordan Park"]
+    assert smem.confusions_for(SERIES) == []             # nothing was proposed, so nothing confused
+    assert sq.undo(AID, "Speaker 1", path=qpath)[0]
+    assert memory_empty()
+
+
+def test_tier_b_assign_learns_no_extra(env, qpath):
+    tier_b(env)
+    env.add()
+    scan(env, qpath)
+    assert sq.assign(AID, "Speaker 1", "Jordan Park", path=qpath)[0]
+    assert memory_empty()
+
+
+def test_personal_file_never_contributes_to_memory(env, qpath):
+    env.add()
+    scan(env, qpath)
+    env.w.config.file_tags_path.write_text(json.dumps({AID: {"scope": "personal"}}), encoding="utf-8")
+    assert sq.decide(AID, "Speaker 1", "wrong", name="Jordan Park", path=qpath)[0] is False
+    assert memory_empty()
+
+
+def test_drop_forgets_what_the_analysis_taught(env, qpath):
+    env.add()
+    scan(env, qpath)
+    assert sq.decide(AID, "Speaker 1", "wrong", name="Jordan Park", path=qpath)[0]
+    assert not memory_empty()
+    assert sq.drop(AID, path=qpath) >= 1
+    assert memory_empty()
+
+
+def test_queue_save_failure_forgets_learning(env, qpath, monkeypatch):
+    env.add()
+    scan(env, qpath)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(sq, "save", boom)
+    ok, _ = sq.decide(AID, "Speaker 1", "wrong", name="Jordan Park", path=qpath)
+    assert not ok and memory_empty()
+
+
+def test_review_label_becomes_proposal_with_confusion_note(env, qpath):
+    smem.record_confusion(SERIES, OTHER, "Jordan Park")
+    env.add()
+    (item,) = scan(env, qpath)["items"]
+    assert item["kind"] == "proposal" and item["proposed"] == OTHER and item["source"] == "calendar-2p"
+    assert item["review"] is True and item["confused_with"] == ["Jordan Park"]
+    assert sq.decide(AID, "Speaker 1", "right", path=qpath)[0]     # Brad can still confirm it
+
+
+# ------------------------------------------------------------------ P7b: few-shot examples
+
+def _decided(i, *, series=SERIES, verdict="right", proposed=OTHER, correct=None, at="2026-12-01T00:00:00",
+             snippets="Speaker 1: thanks for joining"):
+    return {"id": f"aid{i}", "label": "Speaker 1", "kind": "proposal", "path": f"/nowhere/{i}.txt",
+            "series": series, "proposed": proposed, "source": "calendar-llm", "verdict": verdict,
+            "correct_name": correct, "decided_at": at, "snippets": snippets}
+
+
+def test_fewshot_examples_order_and_names(workcall):
+    items = [
+        _decided(1, series="other", at="2026-12-09T00:00:00", snippets="newest other"),
+        _decided(2, at="2026-12-01T00:00:00", snippets="old same"),
+        _decided(3, at="2026-12-05T00:00:00", verdict="wrong", correct="Jordan Park", snippets="wrong same"),
+        _decided(4, verdict="wrong", snippets="nameless wrong"),
+        _decided(5, verdict="unsure", snippets="unsure"),
+        {**_decided(6, snippets="manual"), "kind": "manual"},
+        _decided(7, at=None, verdict=None, snippets="open"),
+    ]
+    ex = sq.fewshot_examples(SERIES, data={"items": items})
+    assert [e["snippet"] for e in ex] == ["wrong same", "old same", "newest other"]
+    assert [e["name"] for e in ex] == ["Jordan Park", OTHER, OTHER]
+    assert all(set(e) == {"label", "name", "snippet"} for e in ex)
+
+
+def test_fewshot_examples_limit_and_exclude_current_file(workcall):
+    items = [_decided(i, at=f"2026-12-{i + 1:02d}T00:00:00") for i in range(9)]
+    assert len(sq.fewshot_examples(SERIES, data={"items": items})) == 6
+    assert len(sq.fewshot_examples(SERIES, limit=2, data={"items": items})) == 2
+    ex = sq.fewshot_examples(SERIES, data={"items": items[:1]}, exclude_id="aid0")
+    assert ex == []
+
+
+def test_fewshot_examples_exclude_personal_and_fail_closed(workcall):
+    items = [_decided(1, snippets="private"), _decided(2, snippets="fine")]
+    workcall.config.file_tags_path.write_text(json.dumps({"aid1": {"scope": "personal"}}), encoding="utf-8")
+    assert [e["snippet"] for e in sq.fewshot_examples(SERIES, data={"items": items})] == ["fine"]
+    workcall.config.file_tags_path.write_text("{bad", encoding="utf-8")
+    assert sq.fewshot_examples(SERIES, data={"items": items}) == []
+
+
+def test_rescan_flags_existing_open_proposal_for_review(env, qpath):
+    env.add()
+    (item,) = scan(env, qpath)["items"]
+    assert not item.get("review")
+    smem.record_confusion(SERIES, OTHER, "Jordan Park")
+    (item,) = scan(env, qpath)["items"]
+    assert item["review"] is True and item["confused_with"] == ["Jordan Park"]
+    smem.forget([{"kind": "confusion", "series": SERIES, "proposed": OTHER, "actual": "Jordan Park"}])
+    (item,) = scan(env, qpath)["items"]
+    assert not item.get("review") and not item.get("confused_with")
+
+
+# ------------------------------------------------------------------ P7b review fixes
+
+def test_gate_items_exclude_review_proposals():
+    base = {"kind": "proposal", "source": "calendar-llm", "verdict": None, "decided_at": None}
+    items = [{**base, "id": "a1", "label": "Speaker 1"},
+             {**base, "id": "a2", "label": "Speaker 1", "review": True},
+             {**base, "id": "a3", "label": "Speaker 1", "review": True, "verdict": "right", "decided_at": "x"}]
+    assert [i["id"] for i in sq.gate_items(items)] == ["a1"]
+
+
+def _wrong_with_name(env, qpath):
+    env.add()
+    scan(env, qpath)
+    assert sq.decide(AID, "Speaker 1", "wrong", name="Jordan Park", path=qpath)[0]
+    assert not memory_empty()
+    return smem.load(), qpath.read_bytes()
+
+
+def test_undo_aborts_untouched_when_forget_fails(env, qpath, monkeypatch):
+    mem, queue_before = _wrong_with_name(env, qpath)
+    f = env.w.analyzed / OUT
+    file_before = f.read_bytes()
+    monkeypatch.setattr(sq.speaker_memory, "forget", lambda *a, **k: False)
+    ok, msg = sq.undo(AID, "Speaker 1", path=qpath)
+    assert not ok and AID in msg and "Jordan" not in msg
+    assert qpath.read_bytes() == queue_before and f.read_bytes() == file_before
+    assert smem.load() == mem
+    assert file_tags.load_strict()[AID]["speakers"] == {"Speaker 1": "Jordan Park"}
+
+
+def test_undo_commit_failure_restores_memory_so_retry_does_not_double_decrement(env, qpath, monkeypatch):
+    mem, _ = _wrong_with_name(env, qpath)
+    real_save = sq.save
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(sq, "save", boom)
+    ok, _ = sq.undo(AID, "Speaker 1", path=qpath)
+    assert not ok
+    assert smem.load() == mem                       # forgotten effect re-recorded
+    assert sq.load(qpath)["items"][0].get("learned")
+    monkeypatch.setattr(sq, "save", real_save)
+    # a second learner of the same pair must survive the retry
+    smem.record_confusion(SERIES, OTHER, "Jordan Park")
+    assert sq.undo(AID, "Speaker 1", path=qpath)[0]
+    assert smem.confusions_for(SERIES) == [{"proposed": OTHER, "actual": "Jordan Park", "count": 1}]
+    assert "learned" not in sq.load(qpath)["items"][0]
+
+
+def test_drop_keeps_rows_when_forget_fails(env, qpath, monkeypatch):
+    mem, queue_before = _wrong_with_name(env, qpath)
+    monkeypatch.setattr(sq.speaker_memory, "forget", lambda *a, **k: False)
+    assert sq.drop(AID, path=qpath) is None
+    assert qpath.read_bytes() == queue_before and smem.load() == mem
+
+
+def test_drop_queue_save_failure_restores_memory(env, qpath, monkeypatch):
+    mem, queue_before = _wrong_with_name(env, qpath)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(sq, "save", boom)
+    assert sq.drop(AID, path=qpath) is None
+    assert qpath.read_bytes() == queue_before and smem.load() == mem
+
+
+def test_quarantine_surfaces_name_free_warning_when_drop_fails(env, qpath, monkeypatch):
+    from analyzer import quarantine
+    _wrong_with_name(env, qpath)
+    monkeypatch.setattr(sq.speaker_memory, "forget", lambda *a, **k: False)
+    result = quarantine.apply(quarantine.plan(AID, "personal"))
+    (msg,) = [m for m in result.failed if "speaker" in m]
+    assert "memory" in msg and "not dropped" in msg
+    assert not any(n in m for m in result.done + result.failed for n in ("Jordan", OTHER, TITLE))
+    assert len(sq.load(qpath)["items"]) == 1
+
+
+def test_wrong_without_name_then_assign_records_confusion_and_undo_reverses(env, qpath):
+    env.add()
+    scan(env, qpath)
+    assert sq.decide(AID, "Speaker 1", "wrong", path=qpath)[0]
+    assert memory_empty()
+    assert sq.assign(AID, "Speaker 1", "Jordan Park", path=qpath)[0]
+    assert smem.confusions_for(SERIES) == [{"proposed": OTHER, "actual": "Jordan Park", "count": 1}]
+    assert smem.extra_attendees(SERIES) == ["Jordan Park"]
+    assert sq.undo(AID, "Speaker 1", kind="manual", path=qpath)[0]
+    assert memory_empty()
+
+
+def test_fewshot_pool_computed_once_and_filtered_per_file(workcall, monkeypatch):
+    items = [_decided(1, snippets="one"), _decided(2, series="other", snippets="two")]
+    calls = []
+    real = sq.countable
+    monkeypatch.setattr(sq, "countable", lambda d: calls.append(1) or real(d))
+    pool = sq.fewshot_pool({"items": items})
+    assert len(calls) == 1
+    a = sq.fewshot_examples(SERIES, exclude_id="aid1", pool=pool)
+    b = sq.fewshot_examples("other", pool=pool)
+    assert len(calls) == 1
+    assert [e["snippet"] for e in a] == ["two"]
+    assert [e["snippet"] for e in b] == ["two", "one"]
+    assert all(set(e) == {"label", "name", "snippet"} for e in a + b)

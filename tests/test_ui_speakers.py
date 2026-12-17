@@ -288,3 +288,73 @@ def test_every_candidate_chip_targets_an_existing_input(env, client, qpath):
     assert len(targets) >= 3
     for t in targets:
         assert f'id="{t}"' in html
+
+
+# ------------------------------------------------------------------ P7b learning
+
+def test_review_proposal_shows_escaped_confusion_note(env, client, qpath):
+    env.add()
+    data = scan(env, qpath)
+    data["items"][0].update(review=True, confused_with=[HOSTILE])
+    sq.save(data, qpath)
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Needs review" in html and "previously confused with" in html
+    assert HOSTILE not in html and "&lt;script&gt;" in html
+
+
+def test_plain_proposal_has_no_confusion_note(env, client, qpath):
+    env.add()
+    scan(env, qpath)
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "previously confused with" not in html and "Needs review" not in html
+
+
+def _learn_twice(env, qpath, name):
+    from analyzer import speaker_memory as smem
+    smem.record_variant("Jordan Parke", name)
+    smem.record_variant("Jordan Parke", name)
+
+
+def test_rolodex_card_lists_paste_ready_line_and_writes_nothing(env, client, qpath):
+    env.add()
+    scan(env, qpath)
+    _learn_twice(env, qpath, "Jordan Park")
+    rolodex = env.w.config.rolodex_path
+    assert not rolodex.exists()
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Suggested rolodex additions (1)" in html
+    assert "- Jordan Park (also heard as: Jordan Parke)" in html
+    assert str(rolodex) in html and "Nothing is written automatically" in html
+    assert 'class="ta-btn ta-btn-sm ta-btn-secondary ta-spk-copy"' in html
+    copy_js = html.split("querySelectorAll('.ta-spk-copy')", 1)[1].split("</script>", 1)[0]
+    assert "navigator.clipboard" in copy_js and "fetch(" not in copy_js
+    assert not rolodex.exists()
+
+
+def test_rolodex_card_skips_names_already_in_rolodex(env, client, qpath):
+    env.add()
+    scan(env, qpath)
+    _learn_twice(env, qpath, "Jordan Park")
+    env.w.config.rolodex_path.write_text("### Jordan Park\n- **Plaud variants:** Jordan Parke\n", encoding="utf-8")
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Suggested rolodex additions (0)" in html
+
+
+def test_rolodex_card_escapes_hostile_names(env, client, qpath):
+    env.add()
+    scan(env, qpath)
+    from analyzer import speaker_memory as smem
+    smem.record_variant(HOSTILE, "Jordan Park")
+    smem.record_variant(HOSTILE, "Jordan Park")
+    html = client.get("/speakers").get_data(as_text=True)
+    assert HOSTILE not in html and "&lt;script&gt;" in html
+
+
+def test_rolodex_card_hidden_when_queue_is_hidden(env, client, qpath):
+    env.add()
+    scan(env, qpath)
+    _learn_twice(env, qpath, "Jordan Park")
+    env.w.config.file_tags_path.write_text("{bad", encoding="utf-8")
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "sidecar unreadable" in html
+    assert "Suggested rolodex additions" not in html and "Jordan Park" not in html

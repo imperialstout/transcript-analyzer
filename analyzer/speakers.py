@@ -55,6 +55,11 @@ class Resolution:
     sources: dict = field(default_factory=dict)
     unresolved: list = field(default_factory=list)
     reasons: dict = field(default_factory=dict)
+    # Labels held back for human review (P7b): proposed name, its source, and the
+    # names it was previously confused with. Never applied by the resolver.
+    review: dict = field(default_factory=dict)
+    review_sources: dict = field(default_factory=dict)
+    review_with: dict = field(default_factory=dict)
 
 
 def _nk(s) -> str:
@@ -271,8 +276,19 @@ def unresolved_labels(frontmatter_dict, body, *, sidecar_speakers=None):
 
 # ------------------------------------------------------------------ resolution
 
-def resolve(labels, event_attendees, *, self_name, sidecar_speakers, named_participants, pick_fn=None):
-    """Map unresolved labels to calendar attendees by the 2-person rule or a constrained pick."""
+_REVIEW_CONFUSED = "needs review: previously confused in this series"
+_REVIEW_LEARNED = "needs review: learned attendee not on the invite"
+_REVIEW_SERIES = "needs review: this series has a recorded confusion"
+
+
+def resolve(labels, event_attendees, *, self_name, sidecar_speakers, named_participants, pick_fn=None,
+            extra_candidates=None, confusions=None):
+    """Map unresolved labels to calendar attendees by the 2-person rule or a constrained pick.
+
+    `extra_candidates` (learned, not invited) only widen the pool; a label that lands
+    on one, or on a name in a recorded `confusions` pair, goes to `review` instead of
+    being resolved. Any confusion for the series also blocks the 2-person rule.
+    """
     res = Resolution()
     sidecar = {_nk(k): (k, str(v or "").strip()) for k, v in (sidecar_speakers or {}).items()}
     taken = {_nk(n) for n in named_participants or []}
@@ -312,6 +328,25 @@ def resolve(labels, event_attendees, *, self_name, sidecar_speakers, named_parti
         if k and k != me and k not in seen_o:
             seen_o.add(k)
             others.append(a)
+    invited = set(seen_o)
+    for a in extra_candidates or []:
+        k = _nk(a)
+        if k and k != me and k not in seen_o and _fold(a) not in {_fold(o) for o in others}:
+            seen_o.add(k)
+            others.append(a)
+    confused: dict = {}
+    for c in confusions or []:
+        p, a = (c.get("proposed"), c.get("actual")) if isinstance(c, dict) else (None, None)
+        if p and a:
+            confused.setdefault(_fold(p), []).append(a)
+            confused.setdefault(_fold(a), []).append(p)
+
+    def review(label, name, source, reason):
+        res.review[label] = name
+        res.review_sources[label] = source
+        res.review_with[label] = list(dict.fromkeys(confused.get(_fold(name), [])))
+        res.reasons[label] = reason
+
     if not others:
         fail("no calendar attendees to choose from")
         return _ordered(res, labels)
@@ -320,6 +355,10 @@ def resolve(labels, event_attendees, *, self_name, sidecar_speakers, named_parti
         x = others[0]
         if _nk(x) in taken:
             fail("only other attendee is already named in the transcript")
+        elif confused:
+            review(pending[0], x, "calendar-2p", _REVIEW_SERIES)
+        elif _nk(x) not in invited:
+            review(pending[0], x, "calendar-2p", _REVIEW_LEARNED)
         else:
             res.speakers[pending[0]] = x
             res.sources[pending[0]] = "calendar-2p"
@@ -352,8 +391,13 @@ def resolve(labels, event_attendees, *, self_name, sidecar_speakers, named_parti
     for label in pending:
         name = chosen.get(label)
         if name is not None and counts[_nk(name)] == 1:
-            res.speakers[label] = name
-            res.sources[label] = "calendar-llm"
+            if _fold(name) in confused:
+                review(label, name, "calendar-llm", _REVIEW_CONFUSED)
+            elif _nk(name) not in invited and _nk(name) != me:
+                review(label, name, "calendar-llm", _REVIEW_LEARNED)
+            else:
+                res.speakers[label] = name
+                res.sources[label] = "calendar-llm"
         else:
             fail("no confident calendar match", [label])
     return _ordered(res, labels)

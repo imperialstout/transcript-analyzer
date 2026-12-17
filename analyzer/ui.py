@@ -3251,7 +3251,9 @@ _SPEAKERS_BODY = """\
       <span class="ta-muted" style="font-size:12px">{{ it.file_label }}</span>
       <span class="ta-badge ta-badge-scope-internal">{{ it.source }}</span>
       {% if it.verdict == 'unsure' %}<span class="ta-badge ta-badge-deferred">Unsure</span>{% endif %}
+      {% if it.review %}<span class="ta-badge ta-badge-deferred">Needs review</span>{% endif %}
     </div>
+    {% if it.review %}<p class="ta-muted" style="font-size:12px;margin:4px 0">Held back from auto-resolve by earlier decisions{% if it.confused_with %}: previously confused with {{ it.confused_with|join(', ') }}{% endif %}.</p>{% endif %}
     {% if it.snippets %}<pre class="ta-spk-snip">{{ it.snippets }}</pre>{% else %}<p class="ta-muted" style="font-size:12px;margin:4px 0">No transcript snippets available.</p>{% endif %}
     <form method="post" action="/speakers/decide" class="ta-spk-form">
       <input type="hidden" name="aid" value="{{ it.id }}">
@@ -3330,6 +3332,20 @@ _SPEAKERS_BODY = """\
   {% endfor %}
 </details>
 
+{% if not hidden_reason %}
+<details class="ta-card" aria-labelledby="sp-rolo-h">
+  <summary id="sp-rolo-h"><strong>Suggested rolodex additions ({{ rolodex_suggestions|length }})</strong></summary>
+  <p class="ta-muted" style="font-size:12px;margin:8px 0">Nothing is written automatically. Copy a line into <code>{{ rolodex_path }}</code> yourself.</p>
+  {% if not rolodex_suggestions %}<p class="ta-muted" style="font-size:13px;margin:0">No suggestions yet: names typed for two or more files, or variants heard twice, show up here.</p>{% endif %}
+  {% for s in rolodex_suggestions %}
+  <div class="ta-spk-decided">
+    <pre class="ta-spk-snip" id="rs{{ loop.index }}" style="flex:1;margin:0">{{ s.line }}</pre>
+    <button type="button" class="ta-btn ta-btn-sm ta-btn-secondary ta-spk-copy" data-target="rs{{ loop.index }}" aria-label="Copy rolodex suggestion {{ loop.index }}">Copy</button>
+  </div>
+  {% endfor %}
+</details>
+{% endif %}
+
 <style>
   .ta-spk-item { border-top: 1px solid var(--slds-g-color-border-1, #e5e5e5); padding: 12px 0; }
   .ta-spk-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -3346,6 +3362,12 @@ document.querySelectorAll('.ta-spk-chip').forEach(function (b) {
   b.addEventListener('click', function () {
     var t = document.getElementById(b.dataset.target);
     if (t) { t.value = b.dataset.name; t.focus(); }
+  });
+});
+document.querySelectorAll('.ta-spk-copy').forEach(function (b) {
+  b.addEventListener('click', function () {
+    var t = document.getElementById(b.dataset.target);
+    if (t && navigator.clipboard) { navigator.clipboard.writeText(t.textContent).then(function () { b.textContent = 'Copied'; }); }
   });
 });
 </script>
@@ -4070,6 +4092,14 @@ def create_app():
         manual_rest = [i for i in manual if not (i.get("snippets") and i.get("suggestions"))]
         decided = [i for i in items if i not in proposals and i not in manual]
         evidence, _ = sq.countable(data)
+        suggestions = []
+        if not hidden_reason:                    # names stay hidden whenever the queue is
+            from . import prompts, speaker_memory
+            try:
+                rolodex_text = prompts.load_rolodex()
+            except OSError:
+                rolodex_text = ""
+            suggestions = speaker_memory.rolodex_suggestions(rolodex_text, speaker_memory.variants(), evidence)
         return _render(
             _SPEAKERS_BODY, page="speakers",
             flash=request.args.get("flash", ""), flash_type=request.args.get("ft", "ok"),
@@ -4077,6 +4107,7 @@ def create_app():
             total_items=len(items), proposals=proposals, manual=manual, decided=decided,
             manual_worth=manual_worth, manual_rest=manual_rest,
             gate=sq.summary(evidence), default_since="2026-10-01",
+            rolodex_suggestions=suggestions, rolodex_path=CONFIG.rolodex_path,
         )
 
     @app.post("/speakers/scan")

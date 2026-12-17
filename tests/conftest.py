@@ -53,6 +53,7 @@ from analyzer import main as main_mod  # noqa: E402
 from analyzer import program_pulse  # noqa: E402
 from analyzer import router  # noqa: E402
 from analyzer import signal_extract  # noqa: E402
+from analyzer import speaker_memory, speaker_queue  # noqa: E402
 from analyzer import ui  # noqa: E402
 
 # --- canned model output -----------------------------------------------------
@@ -299,7 +300,7 @@ _CONFIG_FIELDS = (
     "notes_processed_path", "docs_path", "docs_processed_path", "docs_unsupported_path",
     "prompt_library_path", "context_brief_path", "rolodex_path", "vocabulary_path",
     "file_tags_path", "manifest_path", "backend", "claude_bin", "routing_profile", "shareable_enabled",
-    "plaud_enabled", "personal_calendars", "self_name", "model_override", "models", "default_prompt_key", "anthropic_api_key",
+    "plaud_enabled", "personal_calendars", "self_name", "speaker_fewshot", "model_override", "models", "default_prompt_key", "anthropic_api_key",
 )
 
 
@@ -364,6 +365,8 @@ def workcall(tmp_path, monkeypatch):
     # lands in tmp_path, plus the import-time module constants.
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(brief_state, "_STATE_PATH", w.state_path)
+    monkeypatch.setattr(speaker_memory, "_MEMORY_PATH", tmp_path / "state" / "speaker-memory.json")
+    monkeypatch.setattr(speaker_queue, "_QUEUE_PATH", tmp_path / "state" / "speaker-queue.json")
     monkeypatch.setattr(program_pulse, "_OVERRIDES_PATH", tmp_path / "state" / "program-overrides.json")
     monkeypatch.setattr(ui, "_PROGRAM_OVERRIDES_PATH", tmp_path / "state" / "program-overrides.json")
     monkeypatch.setattr(ui, "_ENV_PATH", tmp_path / "state" / "ui.env")

@@ -64,6 +64,7 @@ class Env:
         self.fetch = lambda s, e: CalendarFetch("ok", events=[event()])
         self.fetch_calls = []
         self.pick_calls = []
+        self.pick_kws = []
         self.picks = []
         monkeypatch.setattr(calendar_reader, "fetch_events", self._fetch)
         monkeypatch.setattr(rs.speaker_pick, "pick_speakers", self._pick)
@@ -75,6 +76,7 @@ class Env:
 
     def _pick(self, transcript, labels, candidates, **kw):
         self.pick_calls.append((list(labels), list(candidates)))
+        self.pick_kws.append(kw)
         return list(self.picks)
 
     def plaud(self, key=KEY, rec="rec1", start=T0, duration=1800):
@@ -432,3 +434,138 @@ def test_report_entries_carry_unresolved_labels_for_queue(env):
     code, report = rs.run()
     (f,) = report["files"]
     assert f["unresolved"] == ["Speaker 1"] and f["meeting_date"] == "2026-12-11" and f["path"]
+
+
+# ------------------------------------------------------------------ P7b: speaker memory in matching
+
+from analyzer import speaker_memory  # noqa: E402
+
+SERIES = speaker_memory.series_id(TITLE)
+PAT = "Pat Kim"
+
+
+def three(env):
+    env.fetch = lambda s, e: CalendarFetch("ok", events=[event(attendees=[
+        det(ME, "sam.lee@example.test", is_self=True), det(OTHER, EMAIL), det(PAT, "pat@example.test")])])
+
+
+def test_extras_reach_picker_but_never_calendar_attendees(env):
+    three(env)
+    speaker_memory.record_assignment(SERIES, "Jordan Park", invitees=[])
+    env.picks = [Pick("Speaker 1", PAT, "evidence", "high")]
+    f = env.add()
+    rc, _ = env.run(*APPLY)
+    assert rc == 0
+    assert "Jordan Park" in env.pick_calls[0][1]
+    m = meta(f)
+    assert m["speakers"] == {"Speaker 1": PAT}
+    assert "Jordan Park" not in m["calendar_attendees"]
+
+
+def test_confused_pick_is_review_and_apply_writes_nothing(env, capsys):
+    three(env)
+    speaker_memory.record_confusion(SERIES, OTHER, "Jordan Park")
+    env.picks = [Pick("Speaker 1", OTHER, "evidence", "high")]
+    f = env.add()
+    before = (f.read_bytes(), f.with_name(SHARE).read_bytes())
+    rc, out = env.run(*APPLY, capsys=capsys)
+    assert rc == 0
+    assert (f.read_bytes(), f.with_name(SHARE).read_bytes()) == before
+    assert "needs review" in out and OTHER not in out and "Jordan Park" not in out and SERIES not in out
+
+
+def test_confusion_blocks_two_person_rule_on_apply(env):
+    speaker_memory.record_confusion(SERIES, PAT, "Jordan Park")
+    f = env.add()
+    before = f.read_bytes()
+    env.flush()
+    code, report = rs.run(apply=True)
+    assert code == 0 and f.read_bytes() == before
+    (entry,) = report["files"]
+    assert entry["status"] == "review" and entry["resolved"] == {}
+    assert entry["review"] == {"Speaker 1": OTHER} and entry["review_sources"] == {"Speaker 1": "calendar-2p"}
+
+
+def test_no_memory_keeps_two_person_behaviour(env):
+    f = env.add()
+    env.run(*APPLY)
+    assert meta(f)["speakers_source"] == {"Speaker 1": "calendar-2p"}
+
+
+# ------------------------------------------------------------------ P7b: few-shot wiring
+
+from analyzer import speaker_queue  # noqa: E402
+
+
+def _queue_with_decision(path, *, aid="otheraid0001", series=SERIES, snippets="Speaker 2: go on, Pat"):
+    speaker_queue.save({"version": 1, "scanned_at": None, "items": [{
+        "id": aid, "label": "Speaker 2", "kind": "proposal", "path": "/nowhere.txt", "series": series,
+        "proposed": PAT, "source": "calendar-llm", "verdict": "right", "decided_at": "2026-12-01T00:00:00",
+        "correct_name": None, "snippets": snippets}]}, path)
+
+
+def test_fewshot_examples_reach_picker(env, tmp_path):
+    three(env)
+    q = tmp_path / "q.json"
+    _queue_with_decision(q)
+    env.add()
+    rc, _ = env.run("--queue", str(q))
+    assert rc == 0
+    (kw,) = env.pick_kws
+    assert kw["examples"] == [{"label": "Speaker 2", "name": PAT, "snippet": "Speaker 2: go on, Pat"}]
+
+
+def test_fewshot_knob_off_sends_no_examples(env, tmp_path):
+    three(env)
+    env.w.set_config(speaker_fewshot=False)
+    q = tmp_path / "q.json"
+    _queue_with_decision(q)
+    env.add()
+    env.run("--queue", str(q))
+    assert not env.pick_kws[0].get("examples")
+
+
+def test_fewshot_excludes_personal_decisions(env, tmp_path):
+    three(env)
+    q = tmp_path / "q.json"
+    _queue_with_decision(q, aid="privateaid01")
+    env.w.config.file_tags_path.write_text(json.dumps({"privateaid01": {"scope": "personal"}}), encoding="utf-8")
+    env.add()
+    env.run("--queue", str(q))
+    assert not env.pick_kws[0].get("examples")
+
+
+@pytest.mark.parametrize("raw,expected", [(None, "True"), ("0", "False"), ("false", "False"), ("1", "True")])
+def test_speaker_fewshot_env_knob(tmp_path, raw, expected):
+    # A fresh interpreter, so CONFIG is really built from the environment (HOME points
+    # at an empty dir: no user .env can interfere).
+    import os
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k != "SPEAKER_FEWSHOT"}
+    env["HOME"] = str(tmp_path)
+    if raw is not None:
+        env["SPEAKER_FEWSHOT"] = raw
+    out = subprocess.run(
+        [sys.executable, "-c", "from analyzer.config import CONFIG; print(CONFIG.speaker_fewshot)"],
+        cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True, text=True, check=True,
+    ).stdout.strip().splitlines()[-1]
+    assert out == expected
+
+
+def test_fewshot_pool_built_once_per_run_and_excludes_each_file(env, tmp_path, monkeypatch):
+    three(env)
+    key2, out2 = "2026-12-11 Alex sync two.txt", OUT.replace("Alex sync", "Alex sync two")
+    aid2 = file_tags.analysis_id(key2)
+    q = tmp_path / "q.json"
+    _queue_with_decision(q, aid=aid2)
+    env.add()
+    env.add(name=out2, key=key2)
+    env.plaud(key=key2, rec="rec2")
+    calls = []
+    real = speaker_queue.countable
+    monkeypatch.setattr(speaker_queue, "countable", lambda d: calls.append(1) or real(d))
+    rc, _ = env.run("--queue", str(q))
+    assert rc == 0 and len(env.pick_kws) == 2
+    assert len(calls) == 1
+    assert sorted(len(kw["examples"]) for kw in env.pick_kws) == [0, 1]

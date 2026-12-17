@@ -9,10 +9,15 @@ An item is one label of one analysis. It carries the eval-sheet keys (`id`,
 `label`, `proposed`, `source`, `snippets`, `verdict`) plus `kind`
 ("proposal" | "manual"), `tier`, `suggestions`, a title-free `file_label`,
 `decided_at`, `correct_name`, `note` and `applied` (what was written, for undo).
+P7b adds `series` (speaker_memory.series_id of the tier-A event, "" otherwise),
+`invitees` (that event's attendee names), `picker_rev` on new proposals, and
+`learned` (the speaker_memory effects a decision applied, reversed on undo),
+and `rejected` on a manual row opened by a nameless Wrong (the proposal it rejected).
 
 PRIVACY: the file holds names and transcript snippets, so it stays under the
 cache dir. Nothing here logs; results and errors name analysis ids and counts
-only. Event titles and emails are never stored.
+only. Emails and event titles are never stored; a series is only an opaque
+hash (speaker_memory.series_id).
 
 Every write is gated the same way the resolver is: the analysis is re-read from
 disk, the scope is re-resolved with the fail-closed sidecar loader (personal is
@@ -27,7 +32,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import file_tags, filesystem, frontmatter, speaker_pick, speakers
+from . import file_tags, filesystem, frontmatter, speaker_memory, speaker_pick, speakers
 from .config import CONFIG
 
 _QUEUE_PATH = Path("~/.cache/transcript-analyzer/speaker-queue.json").expanduser()
@@ -140,6 +145,7 @@ def scan(report: dict, *, path: Path | None = None, source_fn=None) -> dict:
             "meeting_date": f.get("meeting_date", ""),
             "file_label": f"{f.get('meeting_date') or 'undated'} · {f['id']}",
             "verdict": None, "decided_at": None, "correct_name": None, "note": "",
+            "series": f.get("series") or "", "invitees": list(f.get("invitees") or []),
         }
         choices = list(f.get("choices") or f.get("suggestions") or [])
         for label, name in (f.get("resolved") or {}).items():
@@ -150,7 +156,14 @@ def scan(report: dict, *, path: Path | None = None, source_fn=None) -> dict:
             else:
                 fresh.append({**base, "label": label, "proposed": name,
                               "source": (f.get("sources") or {}).get(label),
-                              "kind": "proposal", "suggestions": []})
+                              "kind": "proposal", "suggestions": [], "picker_rev": speaker_pick.PICKER_REV})
+        for label, name in (f.get("review") or {}).items():
+            if (f["id"], _nk(label), speakers._fold(name)) in wrongs:
+                continue
+            fresh.append({**base, "label": label, "proposed": name,
+                          "source": (f.get("review_sources") or {}).get(label),
+                          "kind": "proposal", "suggestions": [], "picker_rev": speaker_pick.PICKER_REV,
+                          "review": True, "confused_with": list((f.get("review_with") or {}).get(label) or [])})
         blocked = {_nk(b) for b in f.get("blocked") or []}
         for label in f.get("unresolved") or []:
             if _nk(label) in blocked:
@@ -167,7 +180,12 @@ def scan(report: dict, *, path: Path | None = None, source_fn=None) -> dict:
         new = fresh_by_key.get(_key(item))
         if new is not None:
             item.update(path=new["path"], tier=new["tier"], suggestions=new["suggestions"],
-                        meeting_date=new["meeting_date"], file_label=new["file_label"])
+                        meeting_date=new["meeting_date"], file_label=new["file_label"],
+                        series=new["series"], invitees=new["invitees"])
+            if _is_open(item):
+                item.pop("review", None)
+                item.pop("confused_with", None)
+                item.update({k: new[k] for k in ("review", "confused_with") if k in new})
             item.pop("stale", None)
             merged.append(item)
             kept += 1
@@ -236,7 +254,8 @@ def scan(report: dict, *, path: Path | None = None, source_fn=None) -> dict:
 
 def gate_items(items) -> list[dict]:
     """Calendar-resolved proposals, and only the first decided one per (analysis, label)."""
-    props = [i for i in items if isinstance(i, dict)
+    # Review-routed proposals were never going to be auto-applied, so they say nothing about the gate.
+    props = [i for i in items if isinstance(i, dict) and not i.get("review")
              and i.get("kind", "proposal") == "proposal" and str(i.get("source") or "").startswith("calendar-")]
     decided_keys = {(i.get("id"), _nk(i.get("label"))) for i in props if not _is_open(i)}
     out, seen = [], set()
@@ -288,8 +307,56 @@ def visible(data: dict) -> tuple[list[dict], str | None]:
     return [i for i in items if Path(i.get("path") or "").is_file()], err
 
 
+def fewshot_pool(data: dict) -> list[dict]:
+    """Every confirmed proposal usable as a picker example; compute once per run.
+
+    Right gives the written name, Wrong the corrected one; nameless Wrong and Unsure
+    teach nothing. Personal-scope items never appear (fail closed: none at all if
+    the sidecar is unreadable).
+    """
+    try:
+        items, err = countable(data)
+        if err:
+            return []
+        rows = []
+        for i in items:
+            if i.get("kind") != "proposal" or not i.get("snippets"):
+                continue
+            if i.get("verdict") == "right":
+                name = i.get("correct_name") or i.get("proposed")
+            elif i.get("verdict") == "wrong":
+                name = i.get("correct_name")
+            else:
+                continue
+            if name:
+                rows.append({"id": i.get("id"), "series": i.get("series"), "decided_at": i.get("decided_at"),
+                             "label": i.get("label"), "name": name, "snippet": i["snippets"]})
+        return rows
+    except Exception:
+        return []
+
+
+def fewshot_examples(series, limit: int = 6, *, exclude_id: str | None = None,
+                     path: Path | None = None, data: dict | None = None,
+                     pool: list[dict] | None = None) -> list[dict]:
+    """Picker examples for one file: same series first, then most recent; never the file itself."""
+    try:
+        if pool is None:
+            pool = fewshot_pool(data if data is not None else load(path))
+        rows = [r for r in pool if r.get("id") != exclude_id]
+        rows.sort(key=lambda r: r.get("decided_at") or "", reverse=True)
+        rows.sort(key=lambda r: not (series and r.get("series") == series))
+        return [{"label": r["label"], "name": r["name"], "snippet": r["snippet"]} for r in rows[:limit]]
+    except Exception:
+        return []
+
+
 def drop(aid: str, path: Path | None = None) -> int | None:
-    """Remove every item for `aid` (quarantine). Count removed, or None if the queue is unreadable. Never raises."""
+    """Remove every item for `aid` (quarantine) and forget what they taught.
+
+    Count removed, or None (rows kept, nothing forgotten) if the queue is unreadable
+    or the queue/memory could not be updated. Never raises.
+    """
     try:
         p = Path(path) if path else _QUEUE_PATH
         if not p.exists():
@@ -300,8 +367,18 @@ def drop(aid: str, path: Path | None = None) -> int | None:
         kept = [i for i in data["items"] if not (isinstance(i, dict) and i.get("id") == aid)]
         n = len(data["items"]) - len(kept)
         if n:
+            gone = [i for i in data["items"] if isinstance(i, dict) and i.get("id") == aid]
+            learned = [e for i in gone for e in i.get("learned") or []]
+            # A quarantined (personal) analysis must not keep teaching the matcher. Forget
+            # first and keep the rows on failure, so a retry still knows what to forget.
+            if not speaker_memory.forget(learned):
+                return None
             data["items"] = kept
-            save(data, p)
+            try:
+                save(data, p)
+            except Exception:
+                speaker_memory.restore(learned)
+                return None
         return n
     except Exception:
         return None
@@ -442,6 +519,28 @@ def _commit(data: dict, path: Path | None, ok_msg: str) -> tuple[bool, str]:
     return True, ok_msg
 
 
+def _learn(item: dict, name: str, *, extra: bool = False, confusion: bool = False) -> list:
+    """Feed one written decision into speaker_memory; returns the effects for undo."""
+    series = item.get("series") or ""
+    effects = []
+    if extra:
+        effects.append(speaker_memory.record_assignment(series, name, invitees=item.get("invitees") or []))
+    if confusion:
+        # A manual row after a nameless Wrong carries the rejected proposal as `rejected`.
+        effects.append(speaker_memory.record_confusion(series, item.get("proposed") or item.get("rejected"), name))
+    effects.append(speaker_memory.record_variant(item.get("label"), name))
+    return [e for e in effects if e]
+
+
+def _commit_learned(data: dict, path, item: dict, learned: list, ok_msg: str) -> tuple[bool, str]:
+    if learned:
+        item["learned"] = learned
+    ok, msg = _commit(data, path, ok_msg)
+    if not ok:
+        speaker_memory.forget(learned)
+    return ok, msg
+
+
 def decide(aid: str, label: str, verdict: str, *, name: str | None = None, path: Path | None = None) -> tuple[bool, str]:
     """Record a verdict on a proposal. Returns (ok, message); never raises."""
     try:
@@ -459,33 +558,40 @@ def decide(aid: str, label: str, verdict: str, *, name: str | None = None, path:
                 return False, _BAD_NAME
         if edited and speakers._fold(name) != speakers._fold(item["proposed"]):
             verdict = "wrong"                    # a different person, not a spelling fix
+        learned: list = []
         if verdict == "right":
             if edited:                           # spelling fix: right, but written as a manual name
                 item["applied"] = _apply_name(item, item["label"], name, "manual")
                 item["correct_name"] = name
             else:
                 item["applied"] = _apply_name(item, item["label"], item["proposed"], item["source"])
+            learned = _learn(item, item["correct_name"] if edited else item["proposed"])
             msg = f"{aid}: recorded right and wrote the name"
         elif verdict == "wrong":
             if name:
                 item["applied"] = _apply_name(item, item["label"], name, "manual")
                 item["correct_name"] = name
+                learned = _learn(item, name, extra=True, confusion=True)
                 msg = f"{aid}: recorded wrong" + (" (different name)" if edited else "") + "; wrote the corrected name"
             else:
                 msg = f"{aid}: recorded wrong; label stays unresolved"
-                if _find(data["items"], aid, label, kind="manual") is None:
-                    data["items"].append({
-                        **{k: item.get(k) for k in ("id", "label", "tier", "path", "meeting_date", "file_label", "snippets")},
+                manual = _find(data["items"], aid, label, kind="manual")
+                if manual is None:
+                    manual = {
+                        **{k: item.get(k) for k in ("id", "label", "tier", "path", "meeting_date", "file_label",
+                                                    "snippets", "series", "invitees")},
                         "proposed": None, "source": None, "kind": "manual", "verdict": None,
                         "decided_at": None, "correct_name": None, "note": "",
                         "suggestions": [s for s in item.get("suggestions") or []
                                         if speakers._fold(s) != speakers._fold(item["proposed"])],
-                    })
+                    }
+                    data["items"].append(manual)
+                manual["rejected"] = item["proposed"]
         else:
             msg = f"{aid}: recorded unsure"
         item["verdict"] = verdict
         item["decided_at"] = _now()
-        return _commit(data, path, msg)
+        return _commit_learned(data, path, item, learned, msg)
     except Refused as e:
         return False, str(e)
     except Exception as e:  # never raise to the UI
@@ -504,7 +610,8 @@ def assign(aid: str, label: str, name: str, *, path: Path | None = None) -> tupl
             return False, "no such unresolved label in the queue"
         item["applied"] = _apply_name(item, item["label"], name, "manual")
         item["verdict"], item["correct_name"], item["decided_at"] = "assigned", name, _now()
-        return _commit(data, path, f"{aid}: assigned")
+        learned = _learn(item, name, extra=True, confusion=bool(item.get("rejected")))
+        return _commit_learned(data, path, item, learned, f"{aid}: assigned")
     except Refused as e:
         return False, str(e)
     except Exception as e:
@@ -558,6 +665,7 @@ def undo(aid: str, label: str, *, kind: str | None = None, path: Path | None = N
         elif applied.get("source") == "manual" and k is not None and _nk(current[k]) != _nk(applied.get("name")):
             return _changed(aid)
         p = Path(item.get("path") or "")
+        writes: list = []
         if applied:
             if not p.is_file() or not _under_analyzed(p):
                 return False, f"{aid}: analysis file not found; rescan"
@@ -583,19 +691,34 @@ def undo(aid: str, label: str, *, kind: str | None = None, path: Path | None = N
             if share is not None:
                 rs._check_body(share_old, share_new)
             if new_text != text:
-                filesystem.write_text(p, new_text)
+                writes.append((p, new_text))
             if share is not None and share_new != share_old:
-                filesystem.write_text(share, share_new)
-        if k is not None and (item.get("verdict") == "left" or applied.get("source") == "manual"):
-            fresh = _sidecar_speakers(aid)
-            fk = next((x for x in fresh if _nk(x) == _nk(item["label"])), None)
-            if fk is not None:
-                del fresh[fk]
-                file_tags.set(aid, speakers=fresh)
-        for field in ("applied", "correct_name"):
-            item.pop(field, None)
-        item["verdict"] = item["decided_at"] = None
-        return _commit(data, path, f"{aid}: undone")
+                writes.append((share, share_new))
+        learned = item.get("learned") or []
+        # Forget before any write: on failure nothing has changed yet. Anything failing
+        # after it re-records, so the queue's `learned` and the memory stay in step and
+        # a retried undo does not decrement twice.
+        if not speaker_memory.forget(learned):
+            return False, f"{aid}: speaker memory could not be updated; nothing undone"
+        try:
+            for target, new in writes:
+                filesystem.write_text(target, new)
+            if k is not None and (item.get("verdict") == "left" or applied.get("source") == "manual"):
+                fresh = _sidecar_speakers(aid)
+                fk = next((x for x in fresh if _nk(x) == _nk(item["label"])), None)
+                if fk is not None:
+                    del fresh[fk]
+                    file_tags.set(aid, speakers=fresh)
+            for field in ("applied", "correct_name", "learned"):
+                item.pop(field, None)
+            item["verdict"] = item["decided_at"] = None
+            ok, msg = _commit(data, path, f"{aid}: undone")
+        except Exception:
+            speaker_memory.restore(learned)
+            raise
+        if not ok:
+            speaker_memory.restore(learned)
+        return ok, msg
     except file_tags.TagStoreUnreadable:
         return False, "file-tags sidecar unreadable; nothing changed"
     except Exception as e:

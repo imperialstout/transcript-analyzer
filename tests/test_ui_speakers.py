@@ -250,3 +250,15 @@ def test_bad_name_flash_is_generic(env, client, qpath):
     msg, ft = flash_of(client.post("/speakers/decide", data={
         "aid": AID, "label": "Speaker 1", "verdict": "wrong", "actual": "Jordan\nPark"}))
     assert ft == "err" and "Jordan" not in msg
+
+
+def test_global_submit_guard_defers_disabling_buttons():
+    # A button disabled inside the submit event is dropped from the form data (verdict lost).
+    src = open(ui.__file__, encoding="utf-8").read()
+    guard = src.split("document.addEventListener('submit'", 1)[1].split("});", 1)[0]
+    assert "setTimeout" in guard and guard.index("setTimeout") < guard.index("btn.disabled = true")
+
+
+def test_decision_redirect_anchors_to_flash(client):
+    r = client.post("/speakers/decide", data={"aid": "x", "label": "y", "verdict": "bogus"})
+    assert r.headers["Location"].endswith("#sp-flash")

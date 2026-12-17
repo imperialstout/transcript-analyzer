@@ -1758,10 +1758,14 @@ document.addEventListener('submit', function(e) {
       form.action.includes('/synthesize') ||
       form.action.includes('/run-analysis')
   )) return;
-  form.querySelectorAll('button[type=submit]').forEach(function(btn) {
-    btn.disabled = true;
-    btn.style.opacity = '0.5';
-  });
+  // Defer: a submit button disabled during the event is left out of the form data,
+  // which drops its name=value (e.g. the /speakers verdict).
+  setTimeout(function() {
+    form.querySelectorAll('button[type=submit]').forEach(function(btn) {
+      btn.disabled = true;
+      btn.style.opacity = '0.5';
+    });
+  }, 0);
 });
 
 // Auto-resume polling if server reports a job in-flight when page loads.
@@ -3207,7 +3211,7 @@ _SLACK_PASTE_BODY = """\
 """
 
 _SPEAKERS_BODY = """\
-{% if flash %}<div class="ta-flash ta-flash-{{ flash_type }}" role="{{ 'alert' if flash_type == 'err' else 'status' }}">{{ flash }}</div>{% endif %}
+{% if flash %}<div id="sp-flash" class="ta-flash ta-flash-{{ flash_type }}" role="{{ 'alert' if flash_type == 'err' else 'status' }}">{{ flash }}</div>{% endif %}
 {% if hidden_reason %}<div class="ta-flash ta-flash-err" role="alert">{{ hidden_reason }}</div>{% endif %}
 
 <div class="ta-card">
@@ -4041,7 +4045,7 @@ def create_app():
 
     # ── /speakers: review calendar-derived speaker proposals ─────────────────
     def _speakers_back(msg, ft="ok"):
-        return redirect(url_for("speakers_page", flash=msg, ft=ft))
+        return redirect(url_for("speakers_page", flash=msg, ft=ft, _anchor="sp-flash"))
 
     @app.get("/speakers")
     def speakers_page():

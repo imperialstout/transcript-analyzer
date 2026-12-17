@@ -90,6 +90,13 @@ fi
 # Status of the notification block above; this script's exit status.
 NOTIFY_RC=$?
 
+# Calendar probe (card R4). EventKit access under launchd is unverified, and this is the only
+# place that runs in launchd's context before inline speaker resolution exists. Records the
+# verdict to calendar-health.json (shown on /speakers); logs only when it is not ok. Bounded
+# by calendar_fetch's own 30s timeout; never alters this script's exit status.
+PROBE_OUT=$("$VENV_PYTHON" -m analyzer calendar-probe --days 0 --source launchd --quiet-ok 2>&1) || \
+    printf '[%s] calendar-probe (launchd) not ok:\n%s\n' "$(date -Iseconds)" "$PROBE_OUT" >> "$LOG_FILE"
+
 # State snapshot (card R1). Best-effort and bounded: a hung Drive mount must not hold the
 # lock dir above, so give it 2 minutes and move on. Never alters this script's exit status.
 if [[ -f "$SCRIPT_DIR/backup_state.py" ]]; then

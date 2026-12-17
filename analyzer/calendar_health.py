@@ -11,6 +11,10 @@ transcript text. Never raises: health bookkeeping must not break a resolve run.
   `query`  the last real calendar fetch (status ok|denied|no_binary|timeout|error)
   `run`    the last resolver run of any kind, including "idle" (nothing to resolve, calendar
            not queried), so an idle run cannot overwrite a recorded failure
+  `probes` the latest standalone probe per source (`probe` = a manual Terminal run,
+           `launchd` = the scheduled-run probe in bin/analyze.sh). Kept apart from `query` so a
+           healthy probe can never mask a failed resolver run, and so the launchd verdict stays
+           visible next to the Terminal one.
 """
 from __future__ import annotations
 
@@ -43,7 +47,8 @@ def _now() -> str:
 
 
 def _empty() -> dict:
-    return {"version": VERSION, "query": None, "run": None, "last_ok_at": None, "fail_streak": 0, "history": []}
+    return {"version": VERSION, "query": None, "run": None, "last_ok_at": None, "fail_streak": 0, "history": [],
+            "probes": {}}
 
 
 def load(path: Path | None = None) -> dict:
@@ -64,6 +69,9 @@ def load(path: Path | None = None) -> dict:
         out["fail_streak"] = data["fail_streak"]
     if isinstance(data.get("history"), list):
         out["history"] = [h for h in data["history"] if isinstance(h, dict)][-KEEP:]
+    if isinstance(data.get("probes"), dict):
+        out["probes"] = {k: v for k, v in data["probes"].items()
+                         if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("status"), str)}
     return out
 
 
@@ -107,6 +115,34 @@ def record(status: str, *, source: str, detail: str = "", events: int = 0, files
             pass
 
 
+def record_probe(status: str, *, source: str, detail: str = "", events: int = 0,
+                 path: Path | None = None, now: str | None = None) -> None:
+    """Note a standalone probe. Touches only `probes[source]`: never the resolver's query/run,
+    streak or history. Best-effort: swallows OSError."""
+    entry = {"at": now or _now(), "status": status, "events": _count(events)}
+    if detail and status != "ok":
+        entry["detail"] = detail[:200]
+    with _LOCK:
+        try:
+            data = load(path)
+            data["probes"][source[:20]] = entry
+            _save(data, path)
+        except OSError:
+            pass
+
+
+def _probe_lines(d: dict) -> list[str]:
+    names = {"launchd": "scheduled run (launchd)", "probe": "Terminal probe"}
+    lines = []
+    for src, e in sorted(d.get("probes", {}).items()):
+        who = names.get(src, src)
+        if e["status"] == "ok":
+            lines.append(f"Probe, {who}: ok at {e.get('at', '')} ({e.get('events', 0)} events).")
+        else:
+            lines.append(f"Probe, {who}: {e['status']} at {e.get('at', '')}. {_HINTS.get(e['status'], '')}".rstrip())
+    return lines
+
+
 def summary(data: dict | None = None) -> dict:
     """Display model. `level`: unknown | ok | warn | fail.
 
@@ -115,7 +151,7 @@ def summary(data: dict | None = None) -> dict:
     d = data if data is not None else load()
     q, run = d.get("query"), d.get("run")
     out = {"level": "unknown", "line": "", "hint": "", "detail": "", "last_ok_at": d.get("last_ok_at"),
-           "fail_streak": d.get("fail_streak", 0), "idle_since": None}
+           "fail_streak": d.get("fail_streak", 0), "idle_since": None, "probes": _probe_lines(d)}
     if not q:
         out["line"] = "Calendar: never queried by speaker resolution (no scan has needed it yet)."
         return out

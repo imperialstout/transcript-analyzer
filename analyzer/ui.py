@@ -3261,6 +3261,7 @@ _SPEAKERS_BODY = """\
     {{ cal.line }}
     {% if cal.hint %}<br><span class="ta-muted">{{ cal.hint }}</span>{% endif %}
     {% if cal.detail %}<span class="ta-muted"> ({{ cal.detail }})</span>{% endif %}
+    {% for pl in cal.probes %}<br><span class="ta-muted">{{ pl }}</span>{% endfor %}
   </p>
   <form method="post" action="/speakers/scan" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
     <div class="ta-field" style="margin:0">

@@ -186,3 +186,18 @@ def test_calendar_probe_reports_denied(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "status: denied" in out
     assert rc != 0
+
+
+def test_probe_records_source_and_quiet_ok(monkeypatch, capsys, tmp_path):
+    from analyzer import calendar_health as ch
+    monkeypatch.setattr(ch, "_HEALTH_PATH", tmp_path / "h.json")
+    _stub(monkeypatch, stdout=json.dumps([_raw()]))
+    assert cr.probe_main(["--days", "0", "--source", "launchd", "--quiet-ok"]) == 0
+    assert capsys.readouterr().out == ""
+    d = ch.load()
+    assert d["probes"]["launchd"]["status"] == "ok" and d["query"] is None
+
+    _stub(monkeypatch, stderr="CALENDAR_ERROR: denied", returncode=2)
+    assert cr.probe_main(["--source", "launchd", "--quiet-ok"]) != 0
+    assert "status: denied" in capsys.readouterr().out
+    assert ch.load()["probes"]["launchd"]["status"] == "denied"

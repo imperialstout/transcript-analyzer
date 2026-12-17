@@ -436,13 +436,18 @@ def probe_main(argv: list[str]) -> int:
 
     ap = argparse.ArgumentParser(prog="analyzer calendar-probe")
     ap.add_argument("--days", type=int, default=1)
+    ap.add_argument("--source", default="probe", help="who is probing: probe (manual) or launchd")
+    ap.add_argument("--quiet-ok", action="store_true", help="print nothing when the status is ok")
     args = ap.parse_args(argv)
 
     today = date.today()
     start, end = today - timedelta(days=args.days), today + timedelta(days=args.days)
     fetched = fetch_events(start, end)
     from . import calendar_health
-    calendar_health.record(fetched.status, source="probe", detail=fetched.detail, events=len(fetched.events))
+    calendar_health.record_probe(fetched.status, source=args.source, detail=fetched.detail,
+                                 events=len(fetched.events))
+    if args.quiet_ok and fetched.status == "ok":
+        return 0
     print(f"range: {start.isoformat()} to {end.isoformat()}")
     print(f"status: {fetched.status}")
     if fetched.detail:

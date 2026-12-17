@@ -77,3 +77,34 @@ def test_record_never_raises_on_unwritable_path(tmp_path):
 def test_no_names_or_titles_stored(hp):
     ch.record("error", source="resolver", detail="exit 1", files_waiting=2, path=hp)
     assert set(ch.load(hp)["query"]) == {"at", "status", "source", "events", "files_waiting", "files_skipped", "detail"}
+
+
+def test_probe_never_masks_a_resolver_failure(hp):
+    ch.record("denied", source="resolver", files_waiting=2, path=hp)
+    ch.record_probe("ok", source="launchd", events=5, path=hp)
+    d = ch.load(hp)
+    assert d["query"]["status"] == "denied" and d["fail_streak"] == 1 and len(d["history"]) == 1
+    s = ch.summary(d)
+    assert s["level"] == "fail"
+    assert any("scheduled run (launchd): ok" in p for p in s["probes"])
+
+
+def test_probe_only_is_unknown_level_but_shows_probe(hp):
+    ch.record_probe("denied", source="launchd", path=hp, now="2026-12-17T12:00:00Z")
+    s = ch.summary(ch.load(hp))
+    assert s["level"] == "unknown" and "never queried" in s["line"]
+    assert len(s["probes"]) == 1 and "denied" in s["probes"][0] and "Privacy" in s["probes"][0]
+
+
+def test_latest_probe_per_source_replaces_older(hp):
+    ch.record_probe("denied", source="launchd", path=hp)
+    ch.record_probe("ok", source="launchd", events=1, path=hp)
+    ch.record_probe("ok", source="probe", events=9, path=hp)
+    d = ch.load(hp)
+    assert set(d["probes"]) == {"launchd", "probe"} and d["probes"]["launchd"]["status"] == "ok"
+
+
+def test_probe_record_never_raises(tmp_path):
+    blocker = tmp_path / "f"
+    blocker.write_text("x")
+    ch.record_probe("ok", source="launchd", path=blocker / "a" / "h.json")

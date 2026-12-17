@@ -493,3 +493,10 @@ def test_calendar_health_line_on_page(client):
     ch.record("ok", source="resolver", events=12)
     html = client.get("/speakers").get_data(as_text=True)
     assert "Calendar: ok" in html and "ta-flash-err\" role=\"alert\" style=\"font-size:12px" not in html
+
+
+def test_launchd_probe_line_on_page(client):
+    from analyzer import calendar_health as ch
+    ch.record_probe("denied", source="launchd")
+    html = client.get("/speakers").get_data(as_text=True)
+    assert "Probe, scheduled run (launchd): denied" in html
